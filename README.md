@@ -21,7 +21,7 @@
 ```text
 potatosheet/
 ├── assets/
-│   └── potatosheet2.png   # App icon and top-left brand logo
+│   └── potatosheet.png   # App icon and top-left brand logo
 ├── src/
 │   ├── lib.rs             # Core library crate exports
 │   ├── sheet.rs           # Workbook, worksheet, and cell input/value model
