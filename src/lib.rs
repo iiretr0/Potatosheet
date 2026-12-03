@@ -1,5 +1,6 @@
 pub mod app;
 pub mod backup;
+pub mod bidi;
 pub mod formula;
 pub mod io;
 pub mod model;

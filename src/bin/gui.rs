@@ -20,6 +20,7 @@ use eframe::egui::{
     TextureOptions, UiBuilder, Vec2, ViewportCommand, Visuals,
 };
 use eframe::egui::text::{CCursor, CCursorRange};
+use potatosheet::bidi;
 use potatosheet::app::{AppState, CellKind, CellView, MAX_COL, MAX_ROW, TAB_COLORS, col_label};
 use potatosheet::io::{ExportMode, FileFormat};
 use potatosheet::settings::{GridFont, Theme};
@@ -1453,13 +1454,18 @@ impl PotatoApp {
                         let (c, r) = self.state.cursor();
                         self.state.edit_buffer = self.state.raw_cell_text(c, r);
                     }
-                    let mut out = egui::TextEdit::singleline(&mut self.state.edit_buffer)
+                    let mut layouter = bidi_layouter(egui::TextStyle::Monospace.resolve(ui.style()));
+                    let rtl = bidi::has_rtl(&self.state.edit_buffer);
+                    let mut edit = egui::TextEdit::singleline(&mut self.state.edit_buffer)
                         .id(bar_id())
                         .desired_width(ui.available_width())
                         .frame(egui::Frame::NONE)
                         .font(egui::TextStyle::Monospace)
-                        .hint_text("Type a value, or = to start a formula, e.g. =SUM(A1:A9)")
-                        .show(ui);
+                        .hint_text("Type a value, or = to start a formula, e.g. =SUM(A1:A9)");
+                    if rtl {
+                        edit = edit.layouter(&mut layouter);
+                    }
+                    let mut out = edit.show(ui);
                     if self.focus_bar {
                         out.response.request_focus();
                         self.focus_bar = false;
@@ -1847,14 +1853,18 @@ impl PotatoApp {
                     }
                     _ => rect,
                 };
-                let galley = painter.layout_no_wrap(view.text.clone(), font.clone(), color);
+                // Right-to-left text (Arabic, Hebrew) in reading order.
+                let shown = bidi::visual(&view.text).into_owned();
+                let galley = painter.layout_no_wrap(shown.clone(), font.clone(), color);
                 let pad = 6.0;
                 let fits = galley.size().x + pad * 2.0 <= rect.width();
                 let (text, align) = match view.kind {
                     CellKind::Number if !fits => ("###".to_string(), Align2::RIGHT_CENTER),
-                    CellKind::Number => (view.text.clone(), Align2::RIGHT_CENTER),
-                    CellKind::Boolean | CellKind::Error => (view.text.clone(), Align2::CENTER_CENTER),
-                    _ => (view.text.clone(), Align2::LEFT_CENTER),
+                    CellKind::Number => (shown, Align2::RIGHT_CENTER),
+                    CellKind::Boolean | CellKind::Error => (shown, Align2::CENTER_CENTER),
+                    // Text that reads from the right starts at the right edge.
+                    _ if bidi::is_rtl(&view.text) => (shown, Align2::RIGHT_CENTER),
+                    _ => (shown, Align2::LEFT_CENTER),
                 };
 
                 // Long text spills into empty neighbours, like other spreadsheets.
@@ -2064,12 +2074,17 @@ impl PotatoApp {
             painter.rect_filled(edit_rect, 0.0, pal.cell_bg);
             painter.rect_stroke(edit_rect, 0.0, Stroke::new(2.0, pal.accent), StrokeKind::Inside);
             let mut child = ui.new_child(UiBuilder::new().max_rect(edit_rect.shrink2(Vec2::new(5.0, 2.0))));
-            let mut out = egui::TextEdit::singleline(&mut self.state.edit_buffer)
+            let mut layouter = bidi_layouter(font.clone());
+            let rtl = bidi::has_rtl(&self.state.edit_buffer);
+            let mut edit = egui::TextEdit::singleline(&mut self.state.edit_buffer)
                 .id(inline_id())
                 .frame(egui::Frame::NONE)
                 .font(font.clone())
-                .desired_width(edit_rect.width() - 10.0)
-                .show(&mut child);
+                .desired_width(edit_rect.width() - 10.0);
+            if rtl {
+                edit = edit.layouter(&mut layouter);
+            }
+            let mut out = edit.show(&mut child);
             if self.focus_inline {
                 out.response.request_focus();
                 self.focus_inline = false;
@@ -2325,9 +2340,9 @@ impl PotatoApp {
                         }
 
                         let text = if active {
-                            RichText::new(&name).strong().color(pal.header_active_text)
+                            RichText::new(bidi::visual(&name)).strong().color(pal.header_active_text)
                         } else {
-                            RichText::new(&name).color(pal.header_text)
+                            RichText::new(bidi::visual(&name)).color(pal.header_text)
                         };
                         let resp = egui::Frame::new()
                             .fill(if active { pal.tab_active_bg } else { pal.tab_inactive_bg })
@@ -2896,4 +2911,15 @@ fn main() -> eframe::Result<()> {
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native("PotatoSheet", options, Box::new(|_cc| Ok(Box::new(PotatoApp::new(state)))))
+}
+
+/// A `TextEdit` layouter that shows right-to-left text (Arabic, Hebrew) in
+/// reading order; egui on its own lays the words out left to right.
+fn bidi_layouter(font: FontId) -> impl FnMut(&egui::Ui, &dyn egui::TextBuffer, f32) -> std::sync::Arc<egui::Galley> {
+    move |ui, buf, _wrap_width| {
+        let color = ui.visuals().override_text_color.unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
+        let mut job = egui::text::LayoutJob::simple_singleline(bidi::visual(buf.as_str()).into_owned(), font.clone(), color);
+        job.keep_trailing_whitespace = true;
+        ui.fonts_mut(|f| f.layout_job(job))
+    }
 }
