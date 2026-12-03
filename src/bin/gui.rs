@@ -32,7 +32,7 @@ use native_dialog::{Outcome, Picker, OPEN_EXTENSIONS};
 use review_dialogs::{NoteDialog, PasswordAction, PasswordDialog, ProtectDialog, ReviewDialog, SnapshotDialog};
 use potatosheet::audit::diff::Change;
 
-const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../assets/potatosheet2.png");
+const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../assets/potatosheet.png");
 
 const HEADER_HEIGHT: f32 = 24.0;
 const MIN_COL_WIDTH: f32 = 28.0;

@@ -1,91 +1,140 @@
-# PotatoSheet
+<p align="center">
+  <img src="assets/potatosheet.png" alt="PotatoSheet logo" width="160">
+</p>
 
-**PotatoSheet** is a dual-interface spreadsheet application written in Rust that pairs an Excel-inspired desktop GUI (`eframe` / `egui`) with a keyboard-driven terminal UI (TUI) over a shared workbook and formula engine.
+<h1 align="center">PotatoSheet</h1>
 
-## Features
+<p align="center">
+  A spreadsheet app written in Rust, with a desktop window <em>and</em> a keyboard-driven terminal UI,
+  both running on the same workbook and formula engine.
+</p>
 
-* **Dual Interface (GUI & TUI):** Work in a graphical spreadsheet window or in a fast terminal UI using the same underlying workbook, sheets, and formula evaluator.
-* **Excel-Inspired GUI:**
-  * Signature green header and status bar with **Light Mode** and **Dark Mode** switching.
-  * **Home**, **Formulas**, and **View** ribbon tabs with file open/save actions, **Clear Cell**, **AutoSum (`Σ`)**, formula insertion templates, gridline toggle, column width slider, and visible row/column controls.
-  * Formula bar showing the active cell coordinate (`A1`, `B2`, ...), `fx` indicator, cancel (`✕`) and commit (`✓`) buttons, plus inline editing via double-click, `Enter`, `F2`, or typing directly on a cell.
-  * Mouse click-and-drag range selection with range highlighting, fill handle, multi-cell `Delete`/`Backspace` clearing, and live status-bar metrics.
-  * Multi-sheet tabs at the bottom with sheet switching and new sheet creation.
-* **Formula Evaluation:** Evaluates numbers, text strings, booleans, arithmetic expressions, and functions including `SUM`, `AVERAGE`, `COUNT`, `MIN`, `MAX`, `IF`, `ROUND`, and `CONCATENATE`.
-* **Import & Export:**
-  * Loads `.csv` files as well as Excel/spreadsheet files (`.xlsx`, `.xls`, `.ods`) via `calamine`.
-  * Exports sheets to `.csv` in **Raw** mode (preserving formulas like `=A1+B1`) or **Evaluated** mode (writing calculated values).
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+  <img alt="Rust 2024" src="https://img.shields.io/badge/rust-2024%20edition-orange.svg">
+</p>
 
-## Project Structure
+---
+
+PotatoSheet opens and saves real Excel and OpenDocument files, works out Excel-style formulas (dynamic arrays and `LAMBDA` included), and adds tools Excel doesn't have, such as SQL queries over your sheets, fuzzy matching and cell-by-cell comparisons with earlier versions.
+
+## Highlights
+
+- **Two ways to work.** A desktop app with a ribbon (egui) and a fast terminal UI with vim-style keys and `:` commands. Both use the same engine, undo history and settings.
+- **Real files.** Opens `.xlsx`, `.xlsm`, `.xls`, `.xlsb`, `.ods`, `.csv`, `.tsv`, `.txt` and `.json`. Saves `.xlsx`, `.ods`, `.csv`, `.tsv` and `.json`. The xlsx output keeps formulas, names, tables, filters, validation, conditional formats, notes and protection.
+- **A serious formula engine.** Around 400 functions, dynamic arrays that spill, `LET` and `LAMBDA`, structured table references, regular expressions and incremental recalculation with cycle detection.
+- **Data tools.** Sort, AutoFilter, remove duplicates, data validation with drop-down lists, conditional formatting (including colour scales and data bars), text to columns, Flash Fill, Goal Seek and pivot tables.
+- **Review and audit.** Trace precedents and dependents, find where an error starts, step through a formula like Excel's *Evaluate Formula*, list circular references, add cell notes, and protect sheets and workbooks with Excel-compatible passwords.
+- **Snapshots and diffs.** Save named snapshots of a workbook and compare any two versions cell by cell. Inserted rows don't make everything below look changed, and recalculated results are shown apart from real edits.
+- **Safe by default.** Auto-save, a recovery copy after a crash, and a backup before any file is overwritten.
+
+## Beyond Excel
+
+| Feature | What it does |
+| --- | --- |
+| `SQL("SELECT … FROM …")` | Query sheets, tables and ranges with SQL: joins, `GROUP BY`, `UNION`, subqueries. The result spills like any dynamic array. |
+| `FUZZYMATCH` / `FUZZYSCORE` | Find the closest text match despite typos and different spellings. |
+| `:why` / **Error Origin** | Follows an error back to the cell it starts in and explains the chain, e.g. `#DIV/0! comes from B1: =10/A1 gives #DIV/0! (via D1 ← C1 ← B1)`. |
+| Snapshot diff | Compare the workbook with any earlier snapshot or file, step through the changes, and write a report sheet. |
+| Terminal UI | A full spreadsheet in your terminal, over SSH included. |
+
+## Getting started
+
+You need a recent stable [Rust toolchain](https://rustup.rs) (2024 edition).
+
+```bash
+# clone this repository, then:
+cd potatosheet
+
+# desktop app
+cargo run --release --bin gui
+
+# terminal UI (optionally open a file straight away)
+cargo run --release -- path/to/book.xlsx
+```
+
+The first build compiles `eframe`/`wgpu` and takes a few minutes; later builds are quick.
+
+**Linux:** **Open** and **Save As** use the desktop's own file window through `zenity` (GNOME/GTK) or `kdialog` (KDE). Without either, PotatoSheet shows its own folder browser.
+
+## Using it
+
+### Desktop app
+
+- Click a cell and start typing, or press `Enter` / `F2` / double-click to edit. `Tab` and `Enter` commit and move.
+- Shift+click, Shift+arrows or dragging select a range. The status bar shows its sum, average and count.
+- `Ctrl+C` / `Ctrl+X` / `Ctrl+V` copy and paste as tab-separated text, so data moves to and from Excel or Google Sheets.
+- `Ctrl+Z` / `Ctrl+Y` undo and redo. `Ctrl+O`, `Ctrl+S` and `Ctrl+Shift+S` open and save through your system's file window.
+- The ribbon tabs are **Home**, **Formulas**, **Data** (sort, filter, validation, conditional formatting, pivots…), **Review** (notes, tracing, Evaluate Formula, protection, snapshots) and **View**.
+- Right-click a cell, a row header or a sheet tab for more actions. `Shift+F2` adds a note.
+
+### Terminal UI
+
+| Keys | Action |
+| --- | --- |
+| `h j k l` / arrows | move |
+| `H J K L` / Shift+arrows | select |
+| `i`, `Enter`, `F2` | edit the cell (`=`, digits or `-` start typing straight away) |
+| `x` / `Del` | clear the selection |
+| `y` `d` `p` | copy, cut, paste |
+| `u` / `Ctrl+R` | undo / redo |
+| `[` `]` | previous / next sheet |
+| `?` | every key and command |
+
+Some commands:
 
 ```text
-potatosheet/
-├── assets/
-│   └── potatosheet.png   # App icon and top-left brand logo
-├── src/
-│   ├── lib.rs             # Core library crate exports
-│   ├── sheet.rs           # Workbook, worksheet, and cell input/value model
-│   ├── formula/           # Formula parser and evaluator
-│   ├── io.rs              # CSV and spreadsheet import/export (calamine)
-│   ├── ui.rs              # Shared state and cell formatting helpers
-│   └── bin/
-│       ├── gui.rs         # Desktop GUI binary (eframe / egui)
-│       └── tui.rs         # Terminal UI binary
-├── Cargo.toml
-└── Cargo.lock
+:w book.xlsx          save (format from the extension)     :o file      open
+:sheet Name           switch to or create a sheet          :q / :wq     quit
+:sort B desc, A       sort                                 :filter B >100
+:validate list a,b    drop-down list                       :cf >100 red conditional format
+:pivot rows=A values=sum:D                                 :goal B5 1000 B1
+:note Check this      add a note                           :trace       trace arrows
+:why                  where does this error start?         :eval        step through a formula
+:protect [password]   protect the sheet                    :snap before take a snapshot
+:diff                 compare with the last snapshot       :set         settings
 ```
 
-## Getting Started
+## Project layout
 
-### 1. Prerequisites
+```text
+src/
+├── model/       workbook, sheets, cells, names, tables, rules, protection, dependency graph
+├── formula/     lexer, parser, evaluator, ~400 functions, regex, SQL, dialects
+├── tools/       sort, filter, dedupe, validation, conditional formats, pivots, goal seek, …
+├── audit/       tracing, step-by-step evaluation, snapshots, workbook diff
+├── io/          xlsx / ods / csv / json readers and writers (own ZIP, DEFLATE and XML code)
+├── app/         AppState: selection, editing, undo, commands (shared by both front-ends)
+├── ui.rs        terminal UI
+├── settings.rs  user settings (TOML)
+├── backup.rs    auto-save, recovery and backups
+└── bin/gui.rs   desktop app (egui) and its dialogs in bin/gui/
+```
 
-* **Rust** (`cargo` and `rustc`) installed. Check with:
-  ```bash
-  rustc --version
-  cargo --version
-  ```
-* Make sure `assets/potatosheet2.png` exists in the project root so `include_bytes!("../../assets/potatosheet2.png")` in `src/bin/gui.rs` compiles cleanly.
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) explains the design and how features plug in, and lists the known limits.
 
-### 2. Run the GUI
+## Settings
 
-From the project root directory:
+Settings are stored as TOML and can be changed in the app (**Settings** in the desktop app, `:set` in the terminal):
+
+- macOS: `~/Library/Application Support/potatosheet/settings.toml`
+- Windows: `%APPDATA%\potatosheet\settings.toml`
+- Linux: `$XDG_CONFIG_HOME/potatosheet/settings.toml` (or `~/.config/potatosheet/`)
+
+## Development
 
 ```bash
-cargo run --bin gui
+cargo test                    # unit and integration tests
+cargo clippy --all-targets    # lints (kept warning-free)
 ```
 
-### 3. Run the TUI
+## Known limits
 
-From the project root directory:
+- Cell formatting (fonts, number formats, borders), column widths and charts are not saved to files yet.
+- Rows and columns cannot be inserted or deleted yet.
+- Macros are never run, and are not kept when saving.
+- Sheet protection prevents accidental changes, as in Excel. It is not encryption.
 
-```bash
-cargo run --bin tui
-```
+## License
 
-### 4. Test & Lint
-
-```bash
-cargo test
-cargo check --all-targets
-cargo clippy --all-targets
-```
-
-## Usage Guide
-
-### GUI Controls
-
-* **Select & Drag:** Click a cell to select it, or click-and-drag across multiple cells to select a range.
-* **Edit Cells:** Double-click a cell, press `Enter` or `F2`, or click inside the formula bar next to `fx`. Press `Enter` or click `✓` to commit, or `Esc` / `✕` to cancel.
-* **Navigate & Clear:** Use the arrow keys or `Tab` to move around; press `Delete` or `Backspace` to clear the selected cell or range.
-* **Open & Save Files:** **Open…**, **Save As…** and **Export values…** on the **Home** tab (or Ctrl+O, Ctrl+Shift+S) open your system's file window (Finder, Explorer, or the GTK/KDE one via `zenity` or `kdialog`) to pick a file or a folder and name. Where no system window is available, PotatoSheet shows its own folder browser. A name typed without an extension is saved as `.xlsx` (`.csv` for value exports).
-* **Manage Sheets & Themes:** Click sheet tabs along the bottom to switch sheets, type a name and click `⊕` to add a new sheet, and use **Dark Mode** / **Light Mode** in the top-right corner.
-
-### TUI Controls
-
-* Move with `h`/`j`/`k`/`l` or arrow keys, press `i` or `Enter` to edit a cell, press `x` to clear, and use `:w`, `:we`, `:o`, `:sheet`, and `:q` commands as shown on the bottom status bar.
-
-## Troubleshooting
-
-* **Missing `assets/potatosheet2.png` at compile time:** Confirm the image is saved at `assets/potatosheet2.png` relative to `Cargo.toml` before running `cargo build` or `cargo run`.
-* **No system file window on Linux:** install `zenity` (GNOME/GTK) or `kdialog` (KDE) to get the desktop's own file window; without them PotatoSheet's built-in browser is used.
-* **First build takes a while:** Compiling `eframe`, `wgpu`, and `calamine` for the first time downloads and builds dependencies; later incremental builds will be much faster.
+[MIT](LICENSE)
