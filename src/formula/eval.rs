@@ -1,504 +1,885 @@
-use crate::formula::lexer::{CellCoordToken, Lexer};
-use crate::formula::parser::{BinaryOperator, Expr, Parser, UnaryOperator};
+//! Evaluates a syntax tree against cell data supplied by an [`EvalContext`].
+//!
+//! The evaluator knows nothing about storage. The workbook implements
+//! `EvalContext`; tests use a small in-memory grid.
+//!
+//! Values flowing through a formula ([`Val`]) are richer than cell values:
+//! a single value, an array (`{1,2;3,4}`, `SEQUENCE(5)`), a reference
+//! (`A1:B9`, read only when needed), or a LAMBDA. Operators and most
+//! functions work element by element on arrays, as in Excel 365, so
+//! `=A1:A5*2` gives five results, which the workbook spills into the cells
+//! below.
 
+use std::cell::Cell;
+use std::cmp::Ordering;
+use std::fmt;
+use std::rc::Rc;
+
+use crate::formula::ast::{BinOp, Bounds, Expr, UnaryOp};
+use crate::formula::functions;
+use crate::formula::value::{
+    coerce_text_to_number, format_general, round_significant, Array, ErrorKind, Value, SIGNIFICANT_DIGITS,
+};
+use crate::model::address::{MAX_COL, MAX_ROW};
+
+/// Whether a row is shown on its sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowState {
+    Visible,
+    /// Hidden by an AutoFilter.
+    Filtered,
+    /// Hidden by the user.
+    Hidden,
+}
+
+/// What a formula can read.
+pub trait EvalContext {
+    /// Value of one cell. `sheet: None` means the formula's own sheet. An
+    /// unknown sheet gives `#REF!`.
+    fn cell(&self, sheet: Option<&str>, col: u32, row: u32) -> Value;
+
+    /// Call `visit(col, row, value)` for each non-empty cell inside `bounds`,
+    /// in row-major order, until it returns `false`. Unknown sheet → `Err(#REF!)`.
+    fn for_each_cell(
+        &self,
+        sheet: Option<&str>,
+        bounds: Bounds,
+        visit: &mut dyn FnMut(u32, u32, &Value) -> bool,
+    ) -> Result<(), ErrorKind>;
+
+    /// Today's date as an Excel serial number (days since 1899-12-30).
+    fn today(&self) -> f64;
+
+    /// Now, as a serial number with the time as the fraction.
+    fn now(&self) -> f64 {
+        self.today()
+    }
+
+    /// The cell the formula is in (column, row): for `ROW()`, `@` and `[@Col]`.
+    fn origin(&self) -> (u32, u32) {
+        (0, 0)
+    }
+
+    /// The last row holding data on a sheet, so whole-column references
+    /// (`A:A`) are read only as far as there is data.
+    fn used_rows(&self, sheet: Option<&str>) -> Result<Option<u32>, ErrorKind> {
+        let mut last: Option<u32> = None;
+        let all = Bounds { c0: 0, r0: 0, c1: MAX_COL, r1: MAX_ROW };
+        self.for_each_cell(sheet, all, &mut |_, r, _| {
+            last = Some(last.map_or(r, |l| l.max(r)));
+            true
+        })?;
+        Ok(last)
+    }
+
+    /// The range a dynamic-array formula at this cell spills into (`A1#`).
+    fn spill_range(&self, _sheet: Option<&str>, _col: u32, _row: u32) -> Option<Bounds> {
+        None
+    }
+
+    /// A random number in [0, 1).
+    fn random(&self) -> f64 {
+        thread_random()
+    }
+
+    /// The formula text of a cell (with `=`), for FORMULATEXT and ISFORMULA.
+    fn formula_text(&self, _sheet: Option<&str>, _col: u32, _row: u32) -> Option<String> {
+        None
+    }
+
+    /// 1-based position of a sheet (`None`: the formula's sheet), for SHEET().
+    fn sheet_number(&self, sheet: Option<&str>) -> Option<usize> {
+        sheet.is_none().then_some(1)
+    }
+
+    fn sheet_count(&self) -> usize {
+        1
+    }
+
+    /// What a defined name or table refers to, for `INDIRECT("Name")`.
+    fn name_reference(&self, _name: &str) -> Option<(Option<String>, Bounds)> {
+        None
+    }
+
+    /// Whether a row is shown. SUBTOTAL and AGGREGATE can leave out rows a
+    /// filter hides, or every hidden row.
+    fn row_state(&self, _sheet: Option<&str>, _row: u32) -> RowState {
+        RowState::Visible
+    }
+
+    /// The formula of a defined name, so a LAMBDA kept in a name can be
+    /// called like a function: `=MYFUNC(2)`.
+    fn defined_function(&self, _name: &str) -> Option<Expr> {
+        None
+    }
+
+    /// A table of data for SQL: a table, defined name, sheet, range
+    /// (`Sheet1!A1:C9`) or file. The first row holds the column names.
+    fn data_source(&self, name: &str) -> Result<Rc<Array>, String> {
+        Err(format!("Unknown table '{}'", name))
+    }
+}
+
+thread_local! {
+    static RANDOM_STATE: Cell<u64> = Cell::new({
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
+        t | 1
+    });
+}
+
+/// xorshift64*: fast, good enough for spreadsheet RAND().
+pub fn thread_random() -> f64 {
+    RANDOM_STATE.with(|s| {
+        let mut x = s.get();
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        s.set(x);
+        (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+    })
+}
+
+/// A block of cells, read lazily.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Value {
-    Number(f64),
-    String(String),
-    Boolean(bool),
-    Empty,
-    Error(String),
+pub struct Area {
+    pub sheet: Option<String>,
+    pub bounds: Bounds,
+    /// `A:C`: only read as far down as the sheet has data.
+    pub whole_columns: bool,
 }
 
-pub trait CellProvider {
-    fn get_cell(&self, sheet: Option<&str>, col: u32, row: u32) -> Result<Value, String>;
-
-    fn get_range(&self, start: &CellCoordToken, end: &CellCoordToken) -> Result<Vec<Value>, String> {
-        let sheet_name = start.sheet_name.as_deref().or(end.sheet_name.as_deref());
-        let min_col = start.col.min(end.col);
-        let max_col = start.col.max(end.col);
-        let min_row = start.row.min(end.row);
-        let max_row = start.row.max(end.row);
-
-        let mut values = Vec::new();
-        for row in min_row..=max_row {
-            for col in min_col..=max_col {
-                values.push(self.get_cell(sheet_name, col, row)?);
-            }
-        }
-        Ok(values)
+impl Area {
+    pub fn cell(sheet: Option<String>, col: u32, row: u32) -> Area {
+        Area { sheet, bounds: Bounds::cell(col, row), whole_columns: false }
     }
 }
 
-fn collect_values(args: &[Expr], provider: &dyn CellProvider) -> Result<Vec<Value>, String> {
-    let mut values = Vec::new();
-    for arg in args {
-        match arg {
-            Expr::Range(start, end) => {
-                values.extend(provider.get_range(start, end)?);
-            }
-            _ => {
-                values.push(eval_expr(arg, provider)?);
-            }
-        }
-    }
-    Ok(values)
+/// A LAMBDA: parameters, body, and the variables it was created with.
+pub struct Lambda {
+    pub params: Vec<String>,
+    pub body: Expr,
+    pub env: Env,
 }
 
-pub fn eval_expr(expr: &Expr, provider: &dyn CellProvider) -> Result<Value, String> {
-    match expr {
-        Expr::Number(n) => Ok(Value::Number(*n)),
-        Expr::String(s) => Ok(Value::String(s.clone())),
-        Expr::Boolean(b) => Ok(Value::Boolean(*b)),
-        Expr::CellRef(coord) => provider.get_cell(coord.sheet_name.as_deref(), coord.col, coord.row),
-        Expr::Range(_, _) => Err("Range cannot be evaluated as a scalar value".into()),
-        Expr::UnaryOp { op, expr } => {
-            let value = eval_expr(expr, provider)?;
-            match op {
-                UnaryOperator::Plus => match value {
-                    Value::Number(n) => Ok(Value::Number(n)),
-                    Value::Empty => Ok(Value::Number(0.0)),
-                    _ => Err("Cannot apply unary plus to non-numeric value".into()),
-                },
-                UnaryOperator::Minus => match value {
-                    Value::Number(n) => Ok(Value::Number(-n)),
-                    Value::Empty => Ok(Value::Number(0.0)),
-                    _ => Err("Cannot apply unary minus to non-numeric value".into()),
-                },
-            }
-        }
-        Expr::BinaryOp { left, op, right } => {
-            let left_val = eval_expr(left, provider)?;
-            let right_val = eval_expr(right, provider)?;
+impl fmt::Debug for Lambda {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LAMBDA({}, {})", self.params.join(", "), self.body)
+    }
+}
 
-            match op {
-                BinaryOperator::Add => {
-                    let left_num = to_number(&left_val)?;
-                    let right_num = to_number(&right_val)?;
-                    Ok(Value::Number(left_num + right_num))
-                }
-                BinaryOperator::Sub => {
-                    let left_num = to_number(&left_val)?;
-                    let right_num = to_number(&right_val)?;
-                    Ok(Value::Number(left_num - right_num))
-                }
-                BinaryOperator::Mul => {
-                    let left_num = to_number(&left_val)?;
-                    let right_num = to_number(&right_val)?;
-                    Ok(Value::Number(left_num * right_num))
-                }
-                BinaryOperator::Div => {
-                    let left_num = to_number(&left_val)?;
-                    let right_num = to_number(&right_val)?;
-                    if right_num == 0.0 {
-                        Err("Division by zero".into())
-                    } else {
-                        Ok(Value::Number(left_num / right_num))
-                    }
-                }
-                BinaryOperator::Pow => {
-                    let left_num = to_number(&left_val)?;
-                    let right_num = to_number(&right_val)?;
-                    Ok(Value::Number(left_num.powf(right_num)))
-                }
-                BinaryOperator::Concat => {
-                    let left_str = to_string(&left_val)?;
-                    let right_str = to_string(&right_val)?;
-                    Ok(Value::String(format!("{}{}", left_str, right_str)))
-                }
-                BinaryOperator::Eq => Ok(Value::Boolean(values_equal(&left_val, &right_val)?)),
-                BinaryOperator::Ne => Ok(Value::Boolean(!values_equal(&left_val, &right_val)?)),
-                BinaryOperator::Lt => {
-                    let left_num = to_number(&left_val)?;
-                    let right_num = to_number(&right_val)?;
-                    Ok(Value::Boolean(left_num < right_num))
-                }
-                BinaryOperator::Gt => {
-                    let left_num = to_number(&left_val)?;
-                    let right_num = to_number(&right_val)?;
-                    Ok(Value::Boolean(left_num > right_num))
-                }
-                BinaryOperator::Le => {
-                    let left_num = to_number(&left_val)?;
-                    let right_num = to_number(&right_val)?;
-                    Ok(Value::Boolean(left_num <= right_num))
-                }
-                BinaryOperator::Ge => {
-                    let left_num = to_number(&left_val)?;
-                    let right_num = to_number(&right_val)?;
-                    Ok(Value::Boolean(left_num >= right_num))
-                }
-            }
+/// LET and LAMBDA variables: a chain from the innermost outwards.
+pub type Env = Option<Rc<Binding>>;
+
+#[derive(Debug)]
+pub struct Binding {
+    /// Upper case.
+    pub name: String,
+    pub value: Val,
+    /// A LAMBDA parameter the caller left out (for ISOMITTED).
+    pub omitted: bool,
+    pub parent: Env,
+}
+
+pub fn bind(env: &Env, name: &str, value: Val, omitted: bool) -> Env {
+    Some(Rc::new(Binding { name: name.to_ascii_uppercase(), value, omitted, parent: env.clone() }))
+}
+
+pub fn lookup<'e>(env: &'e Env, name: &str) -> Option<&'e Binding> {
+    let mut cur = env.as_deref();
+    while let Some(b) = cur {
+        if b.name.eq_ignore_ascii_case(name) {
+            return Some(b);
         }
-        Expr::FunctionCall { name, args } => match name.to_ascii_lowercase().as_str() {
-            "sum" => {
-                if args.is_empty() {
-                    return Err("SUM requires at least one argument".into());
-                }
-                let values = collect_values(args, provider)?;
-                let mut total = 0.0;
-                for val in values {
-                    match val {
-                        Value::Number(n) => total += n,
-                        Value::Empty => {}
-                        Value::Error(e) => return Err(e),
-                        _ => return Err("SUM requires numeric values".into()),
-                    }
-                }
-                Ok(Value::Number(total))
+        cur = b.parent.as_deref();
+    }
+    None
+}
+
+/// A value inside a formula.
+#[derive(Debug, Clone)]
+pub enum Val {
+    S(Value),
+    A(Rc<Array>),
+    R(Area),
+    L(Rc<Lambda>),
+}
+
+impl Val {
+    pub fn err(e: ErrorKind) -> Val {
+        Val::S(Value::Error(e))
+    }
+
+    pub fn num(n: f64) -> Val {
+        Val::S(number_result(Ok(n)))
+    }
+
+    pub fn array(a: Array) -> Val {
+        Val::A(Rc::new(a))
+    }
+
+    /// An array result, or its error.
+    pub fn from_array(a: Result<Array, ErrorKind>) -> Val {
+        match a {
+            Ok(a) if a.rows() == 1 && a.cols() == 1 => Val::S(a.get(0, 0).clone()),
+            Ok(a) => Val::A(Rc::new(a)),
+            Err(e) => Val::err(e),
+        }
+    }
+
+    /// The error this value is, if it is one.
+    pub fn as_error(&self) -> Option<ErrorKind> {
+        match self {
+            Val::S(Value::Error(e)) => Some(*e),
+            _ => None,
+        }
+    }
+}
+
+impl From<Value> for Val {
+    fn from(v: Value) -> Val {
+        Val::S(v)
+    }
+}
+
+/// A formula's final result: one value, or an array to spill.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Value(Value),
+    Array(Rc<Array>),
+}
+
+/// LAMBDA calls may nest this deep (recursive LAMBDAs in names).
+const MAX_CALL_DEPTH: u32 = 100;
+
+/// Evaluates expressions for one formula.
+pub struct Ev<'a> {
+    pub ctx: &'a dyn EvalContext,
+    depth: Cell<u32>,
+}
+
+/// Evaluate a formula as a cell shows it: an array result is kept whole
+/// (to spill); a blank result shows as 0, like Excel's `=A1` on a blank.
+pub fn evaluate_outcome(expr: &Expr, ctx: &dyn EvalContext) -> Outcome {
+    let ev = Ev::new(ctx);
+    let v = ev.eval(expr, &None);
+    ev.outcome(v)
+}
+
+/// Evaluate a formula to one value (the top-left one of an array result).
+pub fn evaluate(expr: &Expr, ctx: &dyn EvalContext) -> Value {
+    match evaluate_outcome(expr, ctx) {
+        Outcome::Value(v) => v,
+        Outcome::Array(a) => a.get(0, 0).clone(),
+    }
+}
+
+impl<'a> Ev<'a> {
+    pub fn new(ctx: &'a dyn EvalContext) -> Self {
+        Ev { ctx, depth: Cell::new(0) }
+    }
+
+    pub fn eval(&self, expr: &Expr, env: &Env) -> Val {
+        match expr {
+            Expr::Number(n) => Val::S(Value::Number(*n)),
+            Expr::Text(s) => Val::S(Value::Text(s.clone())),
+            Expr::Bool(b) => Val::S(Value::Bool(*b)),
+            Expr::Error(e) => Val::err(*e),
+            Expr::Missing => Val::S(Value::Empty),
+            Expr::Ref(r) => Val::R(Area::cell(r.sheet.clone(), r.col, r.row)),
+            Expr::Range(r) => Val::R(Area { sheet: r.sheet.clone(), bounds: r.bounds(), whole_columns: r.whole_columns }),
+            Expr::Name(n) => match lookup(env, n) {
+                Some(b) => b.value.clone(),
+                // The workbook binds defined names before evaluating;
+                // anything still here is unknown.
+                None => Val::err(ErrorKind::Name),
+            },
+            Expr::Structured(_) => Val::err(ErrorKind::Ref),
+            Expr::Paren(e) => self.eval(e, env),
+            Expr::Unary(UnaryOp::Plus, e) => self.eval(e, env),
+            Expr::Unary(UnaryOp::Neg, e) => {
+                let v = self.eval(e, env);
+                self.map(&v, &|x| number_result(to_number(x).map(|n| -n)))
             }
-            "average" => {
-                if args.is_empty() {
-                    return Err("AVERAGE requires at least one argument".into());
+            Expr::Unary(UnaryOp::Implicit, e) => {
+                let v = self.eval(e, env);
+                self.implicit(v)
+            }
+            Expr::Percent(e) => {
+                let v = self.eval(e, env);
+                self.map(&v, &|x| number_result(to_number(x).map(|n| n / 100.0)))
+            }
+            Expr::Binary(op, a, b) => {
+                let (a, b) = (self.eval(a, env), self.eval(b, env));
+                let op = *op;
+                self.broadcast(&[a, b], &|v| binary(op, &v[0], &v[1]))
+            }
+            Expr::Call(name, args) => match lookup(env, name) {
+                // A LET variable holding a LAMBDA is called like a function.
+                Some(Binding { value: Val::L(f), .. }) => {
+                    let f = f.clone();
+                    self.invoke(&f, args, env)
                 }
-                let values = collect_values(args, provider)?;
-                let mut total = 0.0;
-                let mut count = 0usize;
-                for val in values {
-                    match val {
-                        Value::Number(n) => {
-                            total += n;
-                            count += 1;
-                        }
-                        Value::Empty => {}
-                        Value::Error(e) => return Err(e),
-                        _ => return Err("AVERAGE requires numeric values".into()),
+                _ => {
+                    let v = functions::call(self, name, args, env);
+                    if matches!(v, Val::S(Value::Error(ErrorKind::Name)))
+                        && !functions::is_builtin(name)
+                        && let Some(def) = self.ctx.defined_function(name)
+                    {
+                        return match self.eval(&def, &None) {
+                            Val::L(f) => self.invoke(&f, args, env),
+                            Val::S(Value::Error(e)) => Val::err(e),
+                            _ => Val::err(ErrorKind::Value),
+                        };
+                    }
+                    v
+                }
+            },
+            Expr::Invoke(callee, args) => match self.eval(callee, env) {
+                Val::L(f) => self.invoke(&f, args, env),
+                Val::S(Value::Error(e)) => Val::err(e),
+                _ => Val::err(ErrorKind::Value),
+            },
+            Expr::Array(rows) => {
+                let data: Vec<Value> = rows
+                    .iter()
+                    .flatten()
+                    .map(|e| match e {
+                        Expr::Number(n) => Value::Number(*n),
+                        Expr::Text(s) => Value::Text(s.clone()),
+                        Expr::Bool(b) => Value::Bool(*b),
+                        Expr::Error(e) => Value::Error(*e),
+                        _ => Value::Error(ErrorKind::Value),
+                    })
+                    .collect();
+                let cols = rows.first().map_or(0, Vec::len);
+                Val::from_array(Array::new(rows.len(), cols, data))
+            }
+            Expr::Spill(r) => match self.ctx.spill_range(r.sheet.as_deref(), r.col, r.row) {
+                Some(bounds) => Val::R(Area { sheet: r.sheet.clone(), bounds, whole_columns: false }),
+                None => Val::err(ErrorKind::Ref),
+            },
+        }
+    }
+
+    /// Call a LAMBDA with argument expressions evaluated in the caller's scope.
+    pub fn invoke(&self, f: &Lambda, args: &[Expr], env: &Env) -> Val {
+        if args.len() > f.params.len() {
+            return Val::err(ErrorKind::Value);
+        }
+        let values: Vec<(Val, bool)> = args
+            .iter()
+            .map(|a| match a {
+                Expr::Missing => (Val::S(Value::Empty), true),
+                e => (self.eval(e, env), false),
+            })
+            .collect();
+        self.apply(f, values)
+    }
+
+    /// Call a LAMBDA with values (for MAP, REDUCE and friends).
+    pub fn call(&self, f: &Lambda, args: Vec<Val>) -> Val {
+        if args.len() != f.params.len() {
+            return Val::err(ErrorKind::Value);
+        }
+        self.apply(f, args.into_iter().map(|v| (v, false)).collect())
+    }
+
+    fn apply(&self, f: &Lambda, mut args: Vec<(Val, bool)>) -> Val {
+        if self.depth.get() >= MAX_CALL_DEPTH {
+            return Val::err(ErrorKind::Num);
+        }
+        args.resize(f.params.len(), (Val::S(Value::Empty), true));
+        let mut scope = f.env.clone();
+        for (name, (value, omitted)) in f.params.iter().zip(args) {
+            scope = bind(&scope, name, value, omitted);
+        }
+        self.depth.set(self.depth.get() + 1);
+        let result = self.eval(&f.body, &scope);
+        self.depth.set(self.depth.get() - 1);
+        result
+    }
+
+    /// Turn a final value into what the cell shows.
+    pub fn outcome(&self, v: Val) -> Outcome {
+        let blank_is_zero = |v: Value| if v.is_empty() { Value::Number(0.0) } else { v };
+        match v {
+            Val::S(v) => Outcome::Value(blank_is_zero(v)),
+            Val::L(_) => Outcome::Value(Value::Error(ErrorKind::Calc)),
+            other => match self.array(&other) {
+                Err(e) => Outcome::Value(Value::Error(e)),
+                Ok(a) if a.len() == 1 => Outcome::Value(blank_is_zero(a.get(0, 0).clone())),
+                Ok(a) => {
+                    let (rows, cols) = (a.rows(), a.cols());
+                    let data = Rc::unwrap_or_clone(a).into_values().into_iter().map(blank_is_zero).collect();
+                    match Array::new(rows, cols, data) {
+                        Ok(arr) => Outcome::Array(Rc::new(arr)),
+                        Err(e) => Outcome::Value(Value::Error(e)),
                     }
                 }
-                if count == 0 {
-                    Err("AVERAGE has no numeric values".into())
+            },
+        }
+    }
+
+    /// The rows of an area that hold data (whole columns stop at the last used row).
+    pub fn clip(&self, a: &Area) -> Result<Bounds, ErrorKind> {
+        if !a.whole_columns {
+            return Ok(a.bounds);
+        }
+        let last = self.ctx.used_rows(a.sheet.as_deref())?.unwrap_or(0);
+        Ok(Bounds { r1: a.bounds.r1.min(last), ..a.bounds })
+    }
+
+    /// Read an area into an array.
+    pub fn materialize(&self, a: &Area) -> Result<Rc<Array>, ErrorKind> {
+        let b = self.clip(a)?;
+        let (rows, cols) = (b.height() as usize, b.width() as usize);
+        if rows.saturating_mul(cols) > crate::formula::value::MAX_ARRAY_CELLS {
+            return Err(ErrorKind::Num);
+        }
+        if rows * cols == 1 {
+            return Ok(Rc::new(Array::scalar(self.ctx.cell(a.sheet.as_deref(), b.c0, b.r0))));
+        }
+        let mut data = vec![Value::Empty; rows * cols];
+        self.ctx.for_each_cell(a.sheet.as_deref(), b, &mut |c, r, v| {
+            data[(r - b.r0) as usize * cols + (c - b.c0) as usize] = v.clone();
+            true
+        })?;
+        Ok(Rc::new(Array::new(rows, cols, data)?))
+    }
+
+    /// Any value as an array (a single value is 1×1).
+    pub fn array(&self, v: &Val) -> Result<Rc<Array>, ErrorKind> {
+        match v {
+            Val::S(x) => Ok(Rc::new(Array::scalar(x.clone()))),
+            Val::A(a) => Ok(a.clone()),
+            Val::R(area) => self.materialize(area),
+            Val::L(_) => Err(ErrorKind::Calc),
+        }
+    }
+
+    /// One value where only one makes sense; a block of several is `#VALUE!`.
+    pub fn value(&self, v: &Val) -> Value {
+        match v {
+            Val::S(x) => x.clone(),
+            Val::R(a) if a.bounds.area() == 1 => self.ctx.cell(a.sheet.as_deref(), a.bounds.c0, a.bounds.r0),
+            Val::A(arr) if arr.len() == 1 => arr.get(0, 0).clone(),
+            Val::L(_) => Value::Error(ErrorKind::Calc),
+            _ => Value::Error(ErrorKind::Value),
+        }
+    }
+
+    /// `@`: one value from a block, the one in the formula's own row or
+    /// column (or the first value of an array).
+    pub fn implicit(&self, v: Val) -> Val {
+        match v {
+            Val::R(a) if a.bounds.area() > 1 => {
+                let b = a.bounds;
+                let (col, row) = self.ctx.origin();
+                let pick = if b.width() == 1 && (b.r0..=b.r1).contains(&row) {
+                    Some((b.c0, row))
+                } else if b.height() == 1 && (b.c0..=b.c1).contains(&col) {
+                    Some((col, b.r0))
+                } else if b.contains(col, row) {
+                    Some((col, row))
                 } else {
-                    Ok(Value::Number(total / count as f64))
+                    None
+                };
+                match pick {
+                    Some((c, r)) => Val::S(self.ctx.cell(a.sheet.as_deref(), c, r)),
+                    None => Val::err(ErrorKind::Value),
                 }
             }
-            "count" => {
-                if args.is_empty() {
-                    return Err("COUNT requires at least one argument".into());
-                }
-                let values = collect_values(args, provider)?;
-                let mut count = 0usize;
-                for val in values {
-                    match val {
-                        Value::Number(_) => count += 1,
-                        Value::Empty => {}
-                        Value::Error(e) => return Err(e),
-                        _ => {}
+            Val::A(arr) => Val::S(arr.get(0, 0).clone()),
+            other => Val::S(self.value(&other)),
+        }
+    }
+
+    /// Apply `f` to one value or to each element of an array.
+    pub fn map(&self, v: &Val, f: &dyn Fn(&Value) -> Value) -> Val {
+        self.broadcast(std::slice::from_ref(v), &|xs| f(&xs[0]))
+    }
+
+    /// Apply `f` element by element across arguments, Excel style: a
+    /// single value is used everywhere, a single row is repeated down, a
+    /// single column across; positions past a smaller array are `#N/A`.
+    pub fn broadcast(&self, vals: &[Val], f: &dyn Fn(&[Value]) -> Value) -> Val {
+        let single = |v: &Val| match v {
+            Val::S(_) => true,
+            Val::R(a) => a.bounds.area() == 1,
+            Val::A(arr) => arr.len() == 1,
+            Val::L(_) => true,
+        };
+        if vals.iter().all(single) {
+            let xs: Vec<Value> = vals.iter().map(|v| self.value(v)).collect();
+            return Val::S(f(&xs));
+        }
+        let mut arrays = Vec::with_capacity(vals.len());
+        for v in vals {
+            match self.array(v) {
+                Ok(a) => arrays.push(a),
+                Err(e) => return Val::err(e),
+            }
+        }
+        let rows = arrays.iter().map(|a| a.rows()).max().unwrap_or(1);
+        let cols = arrays.iter().map(|a| a.cols()).max().unwrap_or(1);
+        if rows.saturating_mul(cols) > crate::formula::value::MAX_ARRAY_CELLS {
+            return Val::err(ErrorKind::Num);
+        }
+        let mut data = Vec::with_capacity(rows * cols);
+        let mut xs: Vec<Value> = Vec::with_capacity(arrays.len());
+        for r in 0..rows {
+            for c in 0..cols {
+                xs.clear();
+                let mut missing = false;
+                for a in &arrays {
+                    let rr = if a.rows() == 1 { 0 } else { r };
+                    let cc = if a.cols() == 1 { 0 } else { c };
+                    match a.try_get(rr, cc) {
+                        Some(v) => xs.push(v.clone()),
+                        None => missing = true,
                     }
                 }
-                Ok(Value::Number(count as f64))
+                data.push(if missing { Value::Error(ErrorKind::NA) } else { f(&xs) });
             }
-            "min" => {
-                if args.is_empty() {
-                    return Err("MIN requires at least one argument".into());
-                }
-                let values = collect_values(args, provider)?;
-                let mut min_val: Option<f64> = None;
-                for val in values {
-                    match val {
-                        Value::Number(n) => {
-                            min_val = Some(min_val.map_or(n, |cur| cur.min(n)));
-                        }
-                        Value::Empty => {}
-                        Value::Error(e) => return Err(e),
-                        _ => return Err("MIN requires numeric values".into()),
-                    }
-                }
-                min_val
-                    .map(Value::Number)
-                    .ok_or_else(|| "MIN has no numeric values".into())
-            }
-            "max" => {
-                if args.is_empty() {
-                    return Err("MAX requires at least one argument".into());
-                }
-                let values = collect_values(args, provider)?;
-                let mut max_val: Option<f64> = None;
-                for val in values {
-                    match val {
-                        Value::Number(n) => {
-                            max_val = Some(max_val.map_or(n, |cur| cur.max(n)));
-                        }
-                        Value::Empty => {}
-                        Value::Error(e) => return Err(e),
-                        _ => return Err("MAX requires numeric values".into()),
-                    }
-                }
-                max_val
-                    .map(Value::Number)
-                    .ok_or_else(|| "MAX has no numeric values".into())
-            }
-            "if" => {
-                if args.len() != 3 {
-                    return Err("IF requires exactly three arguments".into());
-                }
-                let cond = eval_expr(&args[0], provider)?;
-                if to_boolean(&cond)? {
-                    eval_expr(&args[1], provider)
-                } else {
-                    eval_expr(&args[2], provider)
-                }
-            }
-            "round" => {
-                if args.len() != 2 {
-                    return Err("ROUND requires exactly two arguments".into());
-                }
-                let num = to_number(&eval_expr(&args[0], provider)?)?;
-                let digits = to_number(&eval_expr(&args[1], provider)?)?.trunc() as i32;
-                let factor = 10f64.powi(digits.clamp(-15, 15));
-                Ok(Value::Number((num * factor).round() / factor))
-            }
-            "abs" => {
-                if args.len() != 1 {
-                    return Err("ABS requires exactly one argument".into());
-                }
-                let num = to_number(&eval_expr(&args[0], provider)?)?;
-                Ok(Value::Number(num.abs()))
-            }
-            "and" => {
-                if args.is_empty() {
-                    return Err("AND requires at least one argument".into());
-                }
-                let values = collect_values(args, provider)?;
-                for val in values {
-                    if !to_boolean(&val)? {
-                        return Ok(Value::Boolean(false));
-                    }
-                }
-                Ok(Value::Boolean(true))
-            }
-            "or" => {
-                if args.is_empty() {
-                    return Err("OR requires at least one argument".into());
-                }
-                let values = collect_values(args, provider)?;
-                for val in values {
-                    if to_boolean(&val)? {
-                        return Ok(Value::Boolean(true));
-                    }
-                }
-                Ok(Value::Boolean(false))
-            }
-            "not" => {
-                if args.len() != 1 {
-                    return Err("NOT requires exactly one argument".into());
-                }
-                let val = eval_expr(&args[0], provider)?;
-                Ok(Value::Boolean(!to_boolean(&val)?))
-            }
-            "len" => {
-                if args.len() != 1 {
-                    return Err("LEN requires exactly one argument".into());
-                }
-                let text = to_string(&eval_expr(&args[0], provider)?)?;
-                Ok(Value::Number(text.chars().count() as f64))
-            }
-            "upper" => {
-                if args.len() != 1 {
-                    return Err("UPPER requires exactly one argument".into());
-                }
-                let text = to_string(&eval_expr(&args[0], provider)?)?;
-                Ok(Value::String(text.to_uppercase()))
-            }
-            "lower" => {
-                if args.len() != 1 {
-                    return Err("LOWER requires exactly one argument".into());
-                }
-                let text = to_string(&eval_expr(&args[0], provider)?)?;
-                Ok(Value::String(text.to_lowercase()))
-            }
-            "concatenate" => {
-                if args.is_empty() {
-                    return Err("CONCATENATE requires at least one argument".into());
-                }
-                let values = collect_values(args, provider)?;
-                let mut out = String::new();
-                for val in values {
-                    out.push_str(&to_string(&val)?);
-                }
-                Ok(Value::String(out))
-            }
-            _ => Err(format!("Unknown function: {}", name)),
-        },
+        }
+        Val::from_array(Array::new(rows, cols, data))
     }
 }
 
-fn to_number(value: &Value) -> Result<f64, String> {
-    match value {
+/// Wrap an f64 result, turning NaN/infinity into `#NUM!`.
+pub(crate) fn number_result(n: Result<f64, ErrorKind>) -> Value {
+    match n {
+        Ok(n) if n.is_finite() => Value::Number(if n == 0.0 { 0.0 } else { n }),
+        Ok(_) => Value::Error(ErrorKind::Num),
+        Err(e) => Value::Error(e),
+    }
+}
+
+/// Coerce for arithmetic: blank → 0, TRUE → 1, numeric text → number.
+pub(crate) fn to_number(v: &Value) -> Result<f64, ErrorKind> {
+    match v {
         Value::Number(n) => Ok(*n),
-        Value::String(s) => s
-            .parse::<f64>()
-            .map_err(|_| format!("Cannot convert '{}' to number", s)),
-        Value::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
         Value::Empty => Ok(0.0),
-        Value::Error(e) => Err(e.clone()),
+        Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+        Value::Text(s) => coerce_text_to_number(s).ok_or(ErrorKind::Value),
+        Value::Error(e) => Err(*e),
     }
 }
 
-fn to_string(value: &Value) -> Result<String, String> {
-    match value {
-        Value::Number(n) => Ok(n.to_string()),
-        Value::String(s) => Ok(s.clone()),
-        Value::Boolean(b) => Ok(if *b { "TRUE" } else { "FALSE" }.to_string()),
-        Value::Empty => Ok("".to_string()),
-        Value::Error(e) => Err(e.clone()),
+/// Coerce for text operations: numbers use the General format.
+pub(crate) fn to_text(v: &Value) -> Result<String, ErrorKind> {
+    match v {
+        Value::Number(n) => Ok(format_general(*n)),
+        Value::Text(s) => Ok(s.clone()),
+        Value::Bool(true) => Ok("TRUE".to_string()),
+        Value::Bool(false) => Ok("FALSE".to_string()),
+        Value::Empty => Ok(String::new()),
+        Value::Error(e) => Err(*e),
     }
 }
 
-fn to_boolean(value: &Value) -> Result<bool, String> {
-    match value {
-        Value::Boolean(b) => Ok(*b),
+/// Coerce for conditions: numbers are TRUE unless 0, text must say TRUE/FALSE.
+pub(crate) fn to_bool(v: &Value) -> Result<bool, ErrorKind> {
+    match v {
+        Value::Bool(b) => Ok(*b),
         Value::Number(n) => Ok(*n != 0.0),
-        Value::String(s) => Ok(!s.is_empty()),
         Value::Empty => Ok(false),
-        Value::Error(e) => Err(e.clone()),
+        Value::Text(s) if s.eq_ignore_ascii_case("TRUE") => Ok(true),
+        Value::Text(s) if s.eq_ignore_ascii_case("FALSE") => Ok(false),
+        Value::Text(_) => Err(ErrorKind::Value),
+        Value::Error(e) => Err(*e),
     }
 }
 
-fn values_equal(a: &Value, b: &Value) -> Result<bool, String> {
-    match (a, b) {
-        (Value::Number(n1), Value::Number(n2)) => Ok(*n1 == *n2),
-        (Value::String(s1), Value::String(s2)) => Ok(s1 == s2),
-        (Value::Boolean(b1), Value::Boolean(b2)) => Ok(*b1 == *b2),
-        (Value::Empty, Value::Empty) => Ok(true),
-        (Value::Number(n), Value::String(s)) | (Value::String(s), Value::Number(n)) => s
-            .parse::<f64>()
-            .map(|parsed| parsed == *n)
-            .map_err(|_| "Cannot convert string to number".into()),
-        _ => Ok(false),
+/// Numbers are compared at Excel's 15-digit precision, so `0.1+0.2=0.3` is TRUE.
+pub(crate) fn numbers_equal(a: f64, b: f64) -> bool {
+    round_significant(a, SIGNIFICANT_DIGITS) == round_significant(b, SIGNIFICANT_DIGITS)
+}
+
+fn type_rank(v: &Value) -> u8 {
+    match v {
+        Value::Number(_) | Value::Empty => 0,
+        Value::Text(_) => 1,
+        Value::Bool(_) => 2,
+        Value::Error(_) => 3,
     }
 }
 
-pub fn eval_formula(input: &str, provider: &dyn CellProvider) -> Result<Value, String> {
-    let lexer = Lexer::new(input);
-    let mut parser = Parser::new(lexer)?;
-    let expr = parser.parse()?;
-    eval_expr(&expr, provider)
+/// Excel ordering for comparison operators: numbers < text < logicals; text
+/// is case-insensitive; a blank equals 0, "" or FALSE depending on the other side.
+pub(crate) fn compare(a: &Value, b: &Value) -> Result<Ordering, ErrorKind> {
+    if let Value::Error(e) = a {
+        return Err(*e);
+    }
+    if let Value::Error(e) = b {
+        return Err(*e);
+    }
+    let blank_like = |other: &Value| match other {
+        Value::Text(_) => Value::Text(String::new()),
+        Value::Bool(_) => Value::Bool(false),
+        _ => Value::Number(0.0),
+    };
+    let a = if a.is_empty() { blank_like(b) } else { a.clone() };
+    let b = if b.is_empty() { blank_like(&a) } else { b.clone() };
+    let (ra, rb) = (type_rank(&a), type_rank(&b));
+    if ra != rb {
+        return Ok(ra.cmp(&rb));
+    }
+    Ok(match (&a, &b) {
+        (Value::Number(x), Value::Number(y)) => {
+            if numbers_equal(*x, *y) {
+                Ordering::Equal
+            } else {
+                x.partial_cmp(y).unwrap_or(Ordering::Equal)
+            }
+        }
+        (Value::Text(x), Value::Text(y)) => compare_text(x, y),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        _ => Ordering::Equal,
+    })
+}
+
+/// Case-insensitive text order.
+pub(crate) fn compare_text(a: &str, b: &str) -> Ordering {
+    a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+/// Excel sets an addition or subtraction result to exactly 0 when it is
+/// smaller than the rounding noise of its operands, so `=0.1+0.2-0.3` is 0.
+fn snap_to_zero(result: f64, a: f64, b: f64) -> f64 {
+    let scale = a.abs().max(b.abs());
+    if result != 0.0 && result.abs() < scale * 1e-15 { 0.0 } else { result }
+}
+
+pub(crate) fn binary(op: BinOp, a: &Value, b: &Value) -> Value {
+    let num = |f: fn(f64, f64) -> Result<f64, ErrorKind>| {
+        let x = match to_number(a) {
+            Ok(x) => x,
+            Err(e) => return Value::Error(e),
+        };
+        let y = match to_number(b) {
+            Ok(y) => y,
+            Err(e) => return Value::Error(e),
+        };
+        number_result(f(x, y))
+    };
+    let cmp = |test: fn(Ordering) -> bool| match compare(a, b) {
+        Ok(o) => Value::Bool(test(o)),
+        Err(e) => Value::Error(e),
+    };
+    match op {
+        BinOp::Add => num(|x, y| Ok(snap_to_zero(x + y, x, y))),
+        BinOp::Sub => num(|x, y| Ok(snap_to_zero(x - y, x, y))),
+        BinOp::Mul => num(|x, y| Ok(x * y)),
+        BinOp::Div => num(|x, y| if y == 0.0 { Err(ErrorKind::Div0) } else { Ok(x / y) }),
+        BinOp::Pow => num(power),
+        BinOp::Concat => match (to_text(a), to_text(b)) {
+            (Ok(x), Ok(y)) => Value::Text(x + &y),
+            (Err(e), _) | (_, Err(e)) => Value::Error(e),
+        },
+        BinOp::Eq => cmp(|o| o == Ordering::Equal),
+        BinOp::Ne => cmp(|o| o != Ordering::Equal),
+        BinOp::Lt => cmp(|o| o == Ordering::Less),
+        BinOp::Le => cmp(|o| o != Ordering::Greater),
+        BinOp::Gt => cmp(|o| o == Ordering::Greater),
+        BinOp::Ge => cmp(|o| o != Ordering::Less),
+    }
+}
+
+/// `x^y` with Excel's special cases.
+pub(crate) fn power(x: f64, y: f64) -> Result<f64, ErrorKind> {
+    if x == 0.0 && y == 0.0 {
+        Err(ErrorKind::Num)
+    } else if x == 0.0 && y < 0.0 {
+        Err(ErrorKind::Div0)
+    } else if x < 0.0 && y.fract() != 0.0 {
+        // Odd roots of negatives are real: (-8)^(1/3) = -2.
+        let inv = 1.0 / y;
+        if inv.fract() == 0.0 && (inv as i64) % 2 != 0 {
+            Ok(-(-x).powf(y))
+        } else {
+            Err(ErrorKind::Num)
+        }
+    } else {
+        Ok(x.powf(y))
+    }
+}
+
+/// A small in-memory sheet for evaluator tests.
+#[cfg(test)]
+pub(crate) mod test_grid {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::formula::parser::parse_formula;
+    use crate::model::address::parse_a1;
+
+    #[derive(Default)]
+    pub struct Grid {
+        /// Keyed by (row, col) so iteration is row-major.
+        cells: BTreeMap<(u32, u32), Value>,
+        pub other: BTreeMap<(u32, u32), Value>,
+        /// Rows that are filtered out or hidden.
+        pub rows: BTreeMap<u32, RowState>,
+    }
+
+    impl Grid {
+        pub fn with(cells: &[(&str, Value)]) -> Self {
+            let mut g = Grid::default();
+            for (a1, v) in cells {
+                let a = parse_a1(a1).expect("valid A1");
+                g.cells.insert((a.row, a.col), v.clone());
+            }
+            g
+        }
+
+        pub fn eval(&self, src: &str) -> Value {
+            match parse_formula(src) {
+                Ok(e) => evaluate(&e, self),
+                Err(msg) => panic!("parse error in {src}: {msg}"),
+            }
+        }
+
+        /// All values of a result, row by row (a single value is one row of one).
+        pub fn eval_rows(&self, src: &str) -> Vec<Vec<Value>> {
+            let e = parse_formula(src).unwrap_or_else(|msg| panic!("parse error in {src}: {msg}"));
+            match evaluate_outcome(&e, self) {
+                Outcome::Value(v) => vec![vec![v]],
+                Outcome::Array(a) => (0..a.rows()).map(|r| a.row(r).to_vec()).collect(),
+            }
+        }
+
+        fn sheet(&self, sheet: Option<&str>) -> Result<&BTreeMap<(u32, u32), Value>, ErrorKind> {
+            match sheet {
+                None => Ok(&self.cells),
+                Some(s) if s.eq_ignore_ascii_case("Other") => Ok(&self.other),
+                Some(_) => Err(ErrorKind::Ref),
+            }
+        }
+    }
+
+    impl EvalContext for Grid {
+        fn row_state(&self, sheet: Option<&str>, row: u32) -> RowState {
+            match sheet {
+                None => self.rows.get(&row).copied().unwrap_or(RowState::Visible),
+                Some(_) => RowState::Visible,
+            }
+        }
+
+        fn cell(&self, sheet: Option<&str>, col: u32, row: u32) -> Value {
+            match self.sheet(sheet) {
+                Ok(cells) => cells.get(&(row, col)).cloned().unwrap_or_default(),
+                Err(e) => Value::Error(e),
+            }
+        }
+
+        fn for_each_cell(
+            &self,
+            sheet: Option<&str>,
+            b: Bounds,
+            visit: &mut dyn FnMut(u32, u32, &Value) -> bool,
+        ) -> Result<(), ErrorKind> {
+            for (&(row, col), v) in self.sheet(sheet)?.range((b.r0, 0)..=(b.r1, u32::MAX)) {
+                if b.contains(col, row) && !v.is_empty() && !visit(col, row, v) {
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        fn today(&self) -> f64 {
+            46000.0
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_grid::Grid;
     use super::*;
 
-    struct MockCellProvider;
-
-    impl CellProvider for MockCellProvider {
-        fn get_cell(&self, _sheet: Option<&str>, col: u32, row: u32) -> Result<Value, String> {
-            match (col, row) {
-                (0, 0) => Ok(Value::Number(10.0)),
-                (1, 0) => Ok(Value::Number(20.0)),
-                (0, 1) => Ok(Value::Number(30.0)),
-                (1, 1) => Ok(Value::Number(40.0)),
-                _ => Ok(Value::Empty),
-            }
-        }
+    fn n(x: f64) -> Value {
+        Value::Number(x)
+    }
+    fn t(s: &str) -> Value {
+        Value::Text(s.to_string())
+    }
+    fn err(e: ErrorKind) -> Value {
+        Value::Error(e)
     }
 
     #[test]
-    fn test_arithmetic() {
-        let provider = MockCellProvider;
-        assert_eq!(eval_formula("1 + 2", &provider).unwrap(), Value::Number(3.0));
-        assert_eq!(eval_formula("10 - 5", &provider).unwrap(), Value::Number(5.0));
-        assert_eq!(eval_formula("3 * 4", &provider).unwrap(), Value::Number(12.0));
-        assert_eq!(eval_formula("10 / 2", &provider).unwrap(), Value::Number(5.0));
-        assert_eq!(eval_formula("2 ^ 3", &provider).unwrap(), Value::Number(8.0));
+    fn arithmetic_and_precedence() {
+        let g = Grid::default();
+        assert_eq!(g.eval("1+2*3"), n(7.0));
+        assert_eq!(g.eval("(1+2)*3"), n(9.0));
+        assert_eq!(g.eval("-2^2"), n(4.0));
+        assert_eq!(g.eval("2^3^2"), n(64.0));
+        assert_eq!(g.eval("10%"), n(0.1));
+        assert_eq!(g.eval("200*15%"), n(30.0));
+        assert_eq!(g.eval("1E3/4"), n(250.0));
     }
 
     #[test]
-    fn test_string_concat() {
-        let provider = MockCellProvider;
-        assert_eq!(
-            eval_formula("\"Hello\" & \"World\"", &provider).unwrap(),
-            Value::String("HelloWorld".to_string())
-        );
+    fn floating_point_matches_excel() {
+        let g = Grid::default();
+        assert_eq!(g.eval("0.1+0.2=0.3"), Value::Bool(true));
+        assert_eq!(g.eval("0.1+0.2-0.3"), n(0.0));
+        assert_eq!(g.eval("1-0.9-0.1"), n(0.0));
+        // Real differences are kept.
+        assert_eq!(g.eval("1-0.999"), n(1.0 - 0.999));
+        assert_eq!(g.eval("0.1+0.2"), n(0.1 + 0.2));
     }
 
     #[test]
-    fn test_comparisons() {
-        let provider = MockCellProvider;
-        assert_eq!(eval_formula("1 = 1", &provider).unwrap(), Value::Boolean(true));
-        assert_eq!(eval_formula("1 < 2", &provider).unwrap(), Value::Boolean(true));
-        assert_eq!(eval_formula("2 > 1", &provider).unwrap(), Value::Boolean(true));
-        assert_eq!(eval_formula("1 <= 1", &provider).unwrap(), Value::Boolean(true));
-        assert_eq!(eval_formula("1 >= 1", &provider).unwrap(), Value::Boolean(true));
-        assert_eq!(eval_formula("1 <> 2", &provider).unwrap(), Value::Boolean(true));
+    fn errors_are_values() {
+        let g = Grid::with(&[("A1", n(0.0)), ("A2", t("abc"))]);
+        assert_eq!(g.eval("1/A1"), err(ErrorKind::Div0));
+        assert_eq!(g.eval("A2+1"), err(ErrorKind::Value));
+        assert_eq!(g.eval("(1/A1)&\"x\""), err(ErrorKind::Div0));
+        assert_eq!(g.eval("NOPE(1)"), err(ErrorKind::Name));
+        assert_eq!(g.eval("foo+1"), err(ErrorKind::Name));
+        assert_eq!(g.eval("Missing!A1"), err(ErrorKind::Ref));
+        assert_eq!(g.eval("0^0"), err(ErrorKind::Num));
+        assert_eq!(g.eval("10^400"), err(ErrorKind::Num));
+        // A range on its own spills; the top-left value comes first.
+        assert_eq!(g.eval("A1:A2"), n(0.0));
+        assert_eq!(g.eval_rows("A1:A2"), vec![vec![n(0.0)], vec![t("abc")]]);
+        assert_eq!(g.eval("@A1:A2"), n(0.0));
+        assert_eq!(g.eval("@B5:C6"), err(ErrorKind::Value));
+        assert_eq!(g.eval("#N/A"), err(ErrorKind::NA));
     }
 
     #[test]
-    fn test_if_function() {
-        let provider = MockCellProvider;
-        assert_eq!(eval_formula("IF(1 < 2, 10, 20)", &provider).unwrap(), Value::Number(10.0));
-        assert_eq!(eval_formula("IF(1 > 2, 10, 20)", &provider).unwrap(), Value::Number(20.0));
+    fn coercion_rules() {
+        let g = Grid::with(&[("A1", t(" 12 ")), ("A2", Value::Bool(true))]);
+        assert_eq!(g.eval("A1*2"), n(24.0));
+        assert_eq!(g.eval("A2+1"), n(2.0));
+        assert_eq!(g.eval("B9+1"), n(1.0));
+        assert_eq!(g.eval("B9"), n(0.0));
+        assert_eq!(g.eval("\"Total: \"&1/4"), t("Total: 0.25"));
+        assert_eq!(g.eval("\"a\"&TRUE"), t("aTRUE"));
     }
 
     #[test]
-    fn test_sum_function() {
-        let provider = MockCellProvider;
-        assert_eq!(eval_formula("SUM(10, 20)", &provider).unwrap(), Value::Number(30.0));
-        assert_eq!(eval_formula("SUM(A1:B2)", &provider).unwrap(), Value::Number(100.0));
+    fn comparisons() {
+        let g = Grid::default();
+        assert_eq!(g.eval("\"abc\"=\"ABC\""), Value::Bool(true));
+        assert_eq!(g.eval("\"b\">\"A\""), Value::Bool(true));
+        assert_eq!(g.eval("1<\"a\""), Value::Bool(true)); // numbers sort before text
+        assert_eq!(g.eval("\"z\"<TRUE"), Value::Bool(true)); // text before logicals
+        assert_eq!(g.eval("\"1\"=1"), Value::Bool(false));
+        assert_eq!(g.eval("B9=0"), Value::Bool(true));
+        assert_eq!(g.eval("B9=\"\""), Value::Bool(true));
+        assert_eq!(g.eval("B9=FALSE"), Value::Bool(true));
+        assert_eq!(g.eval("2<>2"), Value::Bool(false));
     }
 
     #[test]
-    fn test_average_function() {
-        let provider = MockCellProvider;
-        assert_eq!(eval_formula("AVERAGE(10, 20)", &provider).unwrap(), Value::Number(15.0));
-    }
-
-    #[test]
-    fn test_min_function() {
-        let provider = MockCellProvider;
-        assert_eq!(eval_formula("MIN(10, 20)", &provider).unwrap(), Value::Number(10.0));
-    }
-
-    #[test]
-    fn test_max_function() {
-        let provider = MockCellProvider;
-        assert_eq!(eval_formula("MAX(10, 20)", &provider).unwrap(), Value::Number(20.0));
-    }
-
-    #[test]
-    fn test_round_and_abs() {
-        let provider = MockCellProvider;
-        assert_eq!(eval_formula("ROUND(3.14159, 2)", &provider).unwrap(), Value::Number(3.14));
-        assert_eq!(eval_formula("ABS(-42.5)", &provider).unwrap(), Value::Number(42.5));
-    }
-
-    #[test]
-    fn test_logic_functions() {
-        let provider = MockCellProvider;
-        assert_eq!(eval_formula("AND(1 < 2, A1:B2)", &provider).unwrap(), Value::Boolean(true));
-        assert_eq!(eval_formula("AND(1 < 2, 0)", &provider).unwrap(), Value::Boolean(false));
-        assert_eq!(eval_formula("OR(0, 2 > 1)", &provider).unwrap(), Value::Boolean(true));
-        assert_eq!(eval_formula("OR(0, \"\")", &provider).unwrap(), Value::Boolean(false));
-        assert_eq!(eval_formula("NOT(1 > 2)", &provider).unwrap(), Value::Boolean(true));
-    }
-
-    #[test]
-    fn test_text_functions() {
-        let provider = MockCellProvider;
-        assert_eq!(eval_formula("LEN(\"potatosheet\")", &provider).unwrap(), Value::Number(11.0));
-        assert_eq!(
-            eval_formula("UPPER(\"potato\")", &provider).unwrap(),
-            Value::String("POTATO".to_string())
-        );
-        assert_eq!(
-            eval_formula("LOWER(\"SHEET\")", &provider).unwrap(),
-            Value::String("sheet".to_string())
-        );
-        assert_eq!(
-            eval_formula("CONCATENATE(\"A1=\", A1)", &provider).unwrap(),
-            Value::String("A1=10".to_string())
-        );
-    }
-
-    #[test]
-    fn test_division_by_zero() {
-        let provider = MockCellProvider;
-        assert_eq!(eval_formula("10 / 0", &provider).unwrap_err(), "Division by zero");
-    }
-
-    #[test]
-    fn test_unknown_function() {
-        let provider = MockCellProvider;
-        assert_eq!(eval_formula("UNKNOWN(10)", &provider).unwrap_err(), "Unknown function: UNKNOWN");
+    fn other_sheet() {
+        let mut g = Grid::default();
+        g.other.insert((0, 0), n(5.0));
+        assert_eq!(g.eval("Other!A1*2"), n(10.0));
+        assert_eq!(g.eval("SUM(Other!A1:B5)"), n(5.0));
     }
 }

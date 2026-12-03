@@ -1,33 +1,18 @@
-pub mod formula;
-pub mod io;
-pub mod sheet;
-pub mod ui;
-
 use std::env;
 use std::path::PathBuf;
 
-use io::load_sheet_csv_from_file;
-use sheet::Workbook;
-use ui::{AppState, TerminalUI};
+use potatosheet::app::AppState;
+use potatosheet::ui::TerminalUI;
 
 fn main() {
-    let mut workbook = Workbook::new();
-    let sheet_name = "Sheet1".to_string();
-    let mut initial_file: Option<PathBuf> = None;
-
-    if let Some(arg) = env::args().nth(1) {
-        let path = PathBuf::from(&arg);
-        if let Err(err) = load_sheet_csv_from_file(&mut workbook, &sheet_name, &path) {
-            eprintln!("Failed to load '{}': {}", arg, err);
-            std::process::exit(1);
-        }
-        initial_file = Some(path);
+    let file = env::args().nth(1).map(PathBuf::from);
+    let mut state = AppState::startup(file.as_deref());
+    if file.is_some() && state.file_path.is_none() {
+        eprintln!("{}", state.status_message);
+        std::process::exit(1);
     }
-
-    let mut state = AppState::new(workbook, sheet_name);
-    if let Some(path) = initial_file {
-        state.status_message = format!("Loaded {}", path.display());
-        state.file_path = Some(path);
+    if file.is_none() && state.status_message == "Ready" {
+        state.status_message = "Welcome! Press ? for keys · :set to change settings".to_string();
     }
 
     let mut ui = TerminalUI::new(state);

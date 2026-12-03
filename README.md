@@ -77,7 +77,7 @@ cargo clippy --all-targets
 * **Select & Drag:** Click a cell to select it, or click-and-drag across multiple cells to select a range.
 * **Edit Cells:** Double-click a cell, press `Enter` or `F2`, or click inside the formula bar next to `fx`. Press `Enter` or click `✓` to commit, or `Esc` / `✕` to cancel.
 * **Navigate & Clear:** Use the arrow keys or `Tab` to move around; press `Delete` or `Backspace` to clear the selected cell or range.
-* **Open & Save Files:** Enter a file path (such as `sheet.csv` or `book.xlsx`) in the **Home** ribbon tab and click **Open CSV**, **Save Raw**, or **Save Evaluated**.
+* **Open & Save Files:** **Open…**, **Save As…** and **Export values…** on the **Home** tab (or Ctrl+O, Ctrl+Shift+S) open your system's file window (Finder, Explorer, or the GTK/KDE one via `zenity` or `kdialog`) to pick a file or a folder and name. Where no system window is available, PotatoSheet shows its own folder browser. A name typed without an extension is saved as `.xlsx` (`.csv` for value exports).
 * **Manage Sheets & Themes:** Click sheet tabs along the bottom to switch sheets, type a name and click `⊕` to add a new sheet, and use **Dark Mode** / **Light Mode** in the top-right corner.
 
 ### TUI Controls
@@ -87,5 +87,5 @@ cargo clippy --all-targets
 ## Troubleshooting
 
 * **Missing `assets/potatosheet2.png` at compile time:** Confirm the image is saved at `assets/potatosheet2.png` relative to `Cargo.toml` before running `cargo build` or `cargo run`.
-* **File not found when opening a file in the GUI:** Check whether your path is relative to the directory where you launched `cargo run --bin gui`, or provide the full file path.
+* **No system file window on Linux:** install `zenity` (GNOME/GTK) or `kdialog` (KDE) to get the desktop's own file window; without them PotatoSheet's built-in browser is used.
 * **First build takes a while:** Compiling `eframe`, `wgpu`, and `calamine` for the first time downloads and builds dependencies; later incremental builds will be much faster.

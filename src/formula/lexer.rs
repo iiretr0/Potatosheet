@@ -1,445 +1,326 @@
-use std::iter::Peekable;
-use std::str::Chars;
+//! Formula text → tokens.
+
+use crate::formula::ast::CellRef;
+use crate::formula::value::ErrorKind;
+use crate::model::address::{parse_a1, parse_col_ref};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
     Number(f64),
-    String(String),
-    Boolean(bool),
-    Identifier(String),
-    CellReference(CellCoordToken),
-    RangeOperator,
-    LeftParen,
-    RightParen,
+    Text(String),
+    Bool(bool),
+    Error(ErrorKind),
+    Ref(CellRef),
+    /// Whole columns, e.g. `A:C` or `Sheet2!$B:$B`.
+    ColRange { sheet: Option<String>, start: (u32, bool), end: (u32, bool) },
+    /// A structured table reference such as `Sales[Amount]` or `[@Qty]`.
+    Structured { table: Option<String>, spec: String },
+    /// A function name (an identifier directly followed by `(`), upper-cased.
+    Func(String),
+    Name(String),
+    LParen,
+    RParen,
     Comma,
+    Colon,
     Plus,
     Minus,
-    Multiply,
-    Divide,
-    Power,
-    Concatenate,
-    Equal,
-    NotEqual,
-    LessThan,
-    GreaterThan,
-    LessThanOrEqual,
-    GreaterThanOrEqual,
-    EndOfInput,
+    Star,
+    Slash,
+    Caret,
+    Amp,
+    Percent,
+    /// `{` and `}` around an array constant; `;` separates its rows.
+    LBrace,
+    RBrace,
+    Semicolon,
+    /// `@`: implicit intersection.
+    At,
+    /// `A1#`: a spill range.
+    Spill(CellRef),
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct CellCoordToken {
-    pub row: u32,
-    pub col: u32,
-    pub absolute_row: bool,
-    pub absolute_col: bool,
-    pub sheet_name: Option<String>,
+struct Lexer<'a> {
+    src: &'a str,
+    pos: usize,
 }
 
-impl std::fmt::Display for CellCoordToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let row_prefix = if self.absolute_row { "$" } else { "" };
-        let col_prefix = if self.absolute_col { "$" } else { "" };
-        match &self.sheet_name {
-            Some(sheet) => write!(
-                f,
-                "{}!{}{}{}{}",
-                sheet,
-                col_prefix,
-                col_to_letters(self.col),
-                row_prefix,
-                self.row + 1
-            ),
-            None => write!(
-                f,
-                "{}{}{}{}",
-                col_prefix,
-                col_to_letters(self.col),
-                row_prefix,
-                self.row + 1
-            ),
-        }
+/// Split formula text (without the leading `=`) into tokens.
+pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
+    let mut lx = Lexer { src, pos: 0 };
+    let mut out = Vec::new();
+    while let Some(tok) = lx.next_token()? {
+        out.push(tok);
     }
+    Ok(out)
 }
 
-impl CellCoordToken {
-    pub fn new(row: u32, col: u32) -> Self {
-        Self {
-            row,
-            col,
-            absolute_row: false,
-            absolute_col: false,
-            sheet_name: None,
-        }
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '.' || c == '$'
+}
+
+impl Lexer<'_> {
+    fn rest(&self) -> &str {
+        &self.src[self.pos..]
     }
 
-    pub fn from_a1(a1: &str) -> Result<Self, String> {
-        let mut chars = a1.chars().peekable();
-        let mut absolute_row = false;
-        let mut absolute_col = false;
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
 
-        let mut sheet_name = None;
-        if chars.peek() == Some(&'\'') {
-            chars.next();
-            let mut sheet_chars = Vec::new();
-            while let Some(c) = chars.next() {
-                if c == '\'' {
-                    if chars.peek() == Some(&'\'') {
-                        sheet_chars.push('\'');
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                } else {
-                    sheet_chars.push(c);
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += c.len_utf8();
+        Some(c)
+    }
+
+    fn eat(&mut self, c: char) -> bool {
+        if self.peek() == Some(c) {
+            self.pos += c.len_utf8();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_while(&mut self, pred: impl Fn(char) -> bool) -> &str {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if !pred(c) {
+                break;
+            }
+            self.pos += c.len_utf8();
+        }
+        &self.src[start..self.pos]
+    }
+
+    fn next_token(&mut self) -> Result<Option<Token>, String> {
+        self.take_while(char::is_whitespace);
+        let Some(c) = self.peek() else {
+            return Ok(None);
+        };
+        let tok = match c {
+            '0'..='9' => self.number()?,
+            '.' if self.rest()[1..].starts_with(|d: char| d.is_ascii_digit()) => self.number()?,
+            '"' => self.string()?,
+            '#' => self.error_literal()?,
+            '\'' => {
+                let sheet = self.quoted_sheet()?;
+                self.after_sheet(sheet)?
+            }
+            c if c.is_alphabetic() || c == '_' || c == '$' || c == '\\' => self.word()?,
+            '[' => {
+                let spec = self.bracketed()?;
+                Token::Structured { table: None, spec }
+            }
+            _ => {
+                self.bump();
+                match c {
+                    '(' => Token::LParen,
+                    ')' => Token::RParen,
+                    ',' => Token::Comma,
+                    ':' => Token::Colon,
+                    '+' => Token::Plus,
+                    '-' => Token::Minus,
+                    '*' => Token::Star,
+                    '/' => Token::Slash,
+                    '^' => Token::Caret,
+                    '&' => Token::Amp,
+                    '%' => Token::Percent,
+                    '{' => Token::LBrace,
+                    '}' => Token::RBrace,
+                    ';' => Token::Semicolon,
+                    '@' => Token::At,
+                    '=' => Token::Eq,
+                    '<' if self.eat('>') => Token::Ne,
+                    '<' if self.eat('=') => Token::Le,
+                    '<' => Token::Lt,
+                    '>' if self.eat('=') => Token::Ge,
+                    '>' => Token::Gt,
+                    other => return Err(format!("Unexpected character '{}'", other)),
                 }
             }
-            if chars.peek() != Some(&'!') {
-                return Err("Sheet name must be followed by '!'. Got invalid reference.".to_string());
-            }
-            chars.next();
-            sheet_name = Some(sheet_chars.iter().collect::<String>());
-        } else if let Some(&'!') = chars.peek() {
-            return Err("Sheet name must be quoted if it contains spaces or special characters.".to_string());
-        } else if let Some(bang_idx) = a1.find('!') {
-            let prefix = &a1[..bang_idx];
-            if prefix.is_empty() {
-                return Err("Sheet name cannot be empty.".to_string());
-            }
-            sheet_name = Some(prefix.to_string());
-            chars = a1[bang_idx + 1..].chars().peekable();
-        }
-
-        if chars.peek() == Some(&'$') {
-            absolute_col = true;
-            chars.next();
-        }
-
-        let mut col_chars = Vec::new();
-        while let Some(&c) = chars.peek() {
-            if c.is_ascii_alphabetic() {
-                col_chars.push(c.to_ascii_uppercase());
-                chars.next();
-            } else {
-                break;
-            }
-        }
-
-        if col_chars.is_empty() {
-            return Err("Expected column reference.".to_string());
-        }
-
-        let col = col_to_index(&col_chars.iter().collect::<String>())?;
-
-        if chars.peek() == Some(&'$') {
-            absolute_row = true;
-            chars.next();
-        }
-
-        let mut row_chars = Vec::new();
-        while let Some(&c) = chars.peek() {
-            if c.is_ascii_digit() {
-                row_chars.push(c);
-                chars.next();
-            } else {
-                break;
-            }
-        }
-
-        if row_chars.is_empty() {
-            return Err("Expected row reference.".to_string());
-        }
-
-        let row = row_chars
-            .iter()
-            .copied()
-            .collect::<String>()
-            .parse::<u32>()
-            .map_err(|_| "Invalid row number.".to_string())?;
-
-        Ok(Self {
-            row: row.saturating_sub(1),
-            col,
-            absolute_row,
-            absolute_col,
-            sheet_name,
-        })
-    }
-}
-
-fn col_to_index(col: &str) -> Result<u32, String> {
-    let mut result = 0u32;
-    for c in col.chars() {
-        let digit = (c.to_ascii_uppercase() as u32)
-            .checked_sub('A' as u32 - 1)
-            .ok_or_else(|| "Invalid column character.".to_string())?;
-        result = result
-            .checked_mul(26)
-            .and_then(|v| v.checked_add(digit))
-            .ok_or_else(|| "Column index overflow.".to_string())?;
-    }
-    Ok(result.saturating_sub(1))
-}
-
-fn col_to_letters(col: u32) -> String {
-    let mut col = col + 1;
-    let mut result = String::new();
-    while col > 0 {
-        let remainder = (col - 1) % 26;
-        result.insert(0, (remainder as u8 + b'A') as char);
-        col = (col - 1) / 26;
-    }
-    result
-}
-
-pub struct Lexer<'a> {
-    chars: Peekable<Chars<'a>>,
-}
-
-impl<'a> Lexer<'a> {
-    pub fn new(input: &'a str) -> Self {
-        Self {
-            chars: input.chars().peekable(),
-        }
+        };
+        Ok(Some(tok))
     }
 
-    fn parse_coord_after_sheet(
-        &mut self,
-        sheet_name: Option<String>,
-        leading_dollar: bool,
-    ) -> Result<CellCoordToken, String> {
-        let mut absolute_col = leading_dollar;
-
-        if !absolute_col && self.chars.peek() == Some(&'$') {
-            absolute_col = true;
-            self.chars.next();
+    fn number(&mut self) -> Result<Token, String> {
+        let start = self.pos;
+        self.take_while(|c| c.is_ascii_digit());
+        if self.eat('.') {
+            self.take_while(|c| c.is_ascii_digit());
         }
-
-        let mut col_chars = Vec::new();
-        while let Some(&c) = self.chars.peek() {
-            if c.is_ascii_alphabetic() {
-                col_chars.push(c.to_ascii_uppercase());
-                self.chars.next();
-            } else {
-                break;
+        // Exponent only if digits follow: `1E5`, `2.5e-3`.
+        let rest = self.rest();
+        if rest.starts_with(['e', 'E']) {
+            let after = &rest[1..];
+            let after = after.strip_prefix(['+', '-']).unwrap_or(after);
+            if after.starts_with(|c: char| c.is_ascii_digit()) {
+                self.pos += rest.len() - after.len();
+                self.take_while(|c| c.is_ascii_digit());
             }
         }
-
-        if col_chars.is_empty() {
-            return Err("Expected column reference.".to_string());
+        let text = &self.src[start..self.pos];
+        if self.peek() == Some('.') {
+            return Err(format!("Invalid number '{}.'", text));
         }
-
-        let col = col_to_index(&col_chars.iter().collect::<String>())?;
-
-        let mut absolute_row = false;
-        if self.chars.peek() == Some(&'$') {
-            absolute_row = true;
-            self.chars.next();
-        }
-
-        let mut row_chars = Vec::new();
-        while let Some(&c) = self.chars.peek() {
-            if c.is_ascii_digit() {
-                row_chars.push(c);
-                self.chars.next();
-            } else {
-                break;
-            }
-        }
-
-        if row_chars.is_empty() {
-            return Err("Expected row reference.".to_string());
-        }
-
-        let row = row_chars
-            .iter()
-            .copied()
-            .collect::<String>()
-            .parse::<u32>()
-            .map_err(|_| "Invalid row number.".to_string())?;
-
-        Ok(CellCoordToken {
-            row: row.saturating_sub(1),
-            col,
-            absolute_row,
-            absolute_col,
-            sheet_name,
-        })
+        text.parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(Token::Number)
+            .ok_or_else(|| format!("Invalid number '{}'", text))
     }
 
-    pub fn next_token(&mut self) -> Result<Token, String> {
+    fn string(&mut self) -> Result<Token, String> {
+        self.bump(); // opening quote
+        let mut s = String::new();
         loop {
-            match self.chars.next() {
-                Some(c) => {
-                    return match c {
-                        '0'..='9' => {
-                            let mut num_str = c.to_string();
-                            while let Some(&next_char) = self.chars.peek() {
-                                if next_char.is_ascii_digit() || next_char == '.' {
-                                    num_str.push(next_char);
-                                    self.chars.next();
-                                } else {
-                                    break;
-                                }
-                            }
-                            Ok(Token::Number(
-                                num_str.parse::<f64>().map_err(|_| "Invalid number.".to_string())?,
-                            ))
-                        }
-                        '"' => {
-                            let mut string_content = String::new();
-                            while let Some(next_char) = self.chars.next() {
-                                if next_char == '"' {
-                                    if self.chars.peek() == Some(&'"') {
-                                        string_content.push('"');
-                                        self.chars.next();
-                                    } else {
-                                        break;
-                                    }
-                                } else {
-                                    string_content.push(next_char);
-                                }
-                            }
-                            Ok(Token::String(string_content))
-                        }
-                        '\'' => {
-                            let start_pos = self.chars.clone();
-                            let mut sheet_chars = Vec::new();
-                            while let Some(ch) = self.chars.next() {
-                                if ch == '\'' {
-                                    if self.chars.peek() == Some(&'\'') {
-                                        sheet_chars.push('\'');
-                                        self.chars.next();
-                                    } else {
-                                        break;
-                                    }
-                                } else {
-                                    sheet_chars.push(ch);
-                                }
-                            }
+            match self.bump() {
+                None => return Err("Text is missing its closing quote (\")".to_string()),
+                Some('"') if self.eat('"') => s.push('"'),
+                Some('"') => return Ok(Token::Text(s)),
+                Some(c) => s.push(c),
+            }
+        }
+    }
 
-                            if self.chars.peek() == Some(&'!') {
-                                self.chars.next();
-                                let sheet_name = sheet_chars.iter().collect::<String>();
-                                let coord = self.parse_coord_after_sheet(Some(sheet_name), false)?;
-                                Ok(Token::CellReference(coord))
-                            } else {
-                                self.chars = start_pos;
-                                let mut string_content = String::new();
-                                while let Some(next_char) = self.chars.next() {
-                                    if next_char == '\'' {
-                                        if self.chars.peek() == Some(&'\'') {
-                                            string_content.push('\'');
-                                            self.chars.next();
-                                        } else {
-                                            break;
-                                        }
-                                    } else {
-                                        string_content.push(next_char);
-                                    }
-                                }
-                                Ok(Token::String(string_content))
-                            }
-                        }
-                        '$' => {
-                            let coord = self.parse_coord_after_sheet(None, true)?;
-                            Ok(Token::CellReference(coord))
-                        }
-                        'A'..='Z' | 'a'..='z' | '_' => {
-                            let mut identifier = c.to_string();
-                            while let Some(&next_char) = self.chars.peek() {
-                                if next_char.is_ascii_alphanumeric() || next_char == '_' {
-                                    identifier.push(next_char);
-                                    self.chars.next();
-                                } else {
-                                    break;
-                                }
-                            }
+    fn error_literal(&mut self) -> Result<Token, String> {
+        let rest = self.rest();
+        for kind in ErrorKind::ALL {
+            let code = kind.code();
+            if rest.len() >= code.len() && rest[..code.len()].eq_ignore_ascii_case(code) {
+                self.pos += code.len();
+                return Ok(Token::Error(kind));
+            }
+        }
+        Err(format!("Unknown error value '{}'", rest.split(|c: char| c.is_whitespace() || c == ',' || c == ')').next().unwrap_or("#")))
+    }
 
-                            if self.chars.peek() == Some(&'!') {
-                                self.chars.next(); // consume '!'
-                                let coord = self.parse_coord_after_sheet(Some(identifier), false)?;
-                                return Ok(Token::CellReference(coord));
-                            }
+    fn quoted_sheet(&mut self) -> Result<String, String> {
+        self.bump(); // opening quote
+        let mut s = String::new();
+        loop {
+            match self.bump() {
+                None => return Err("Sheet name is missing its closing quote (')".to_string()),
+                Some('\'') if self.eat('\'') => s.push('\''),
+                Some('\'') => break,
+                Some(c) => s.push(c),
+            }
+        }
+        if !self.eat('!') {
+            return Err(format!("Expected '!' after sheet name '{}'", s));
+        }
+        Ok(s)
+    }
 
-                            if self.chars.peek() == Some(&'$')
-                                && identifier.chars().all(|ch| ch.is_ascii_alphabetic())
-                            {
-                                let col = col_to_index(&identifier.to_ascii_uppercase())?;
-                                self.chars.next(); // consume '$'
-                                let mut row_chars = Vec::new();
-                                while let Some(&next_c) = self.chars.peek() {
-                                    if next_c.is_ascii_digit() {
-                                        row_chars.push(next_c);
-                                        self.chars.next();
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                if row_chars.is_empty() {
-                                    return Err("Expected row reference.".to_string());
-                                }
-                                let row = row_chars
-                                    .iter()
-                                    .copied()
-                                    .collect::<String>()
-                                    .parse::<u32>()
-                                    .map_err(|_| "Invalid row number.".to_string())?;
-                                return Ok(Token::CellReference(CellCoordToken {
-                                    row: row.saturating_sub(1),
-                                    col,
-                                    absolute_row: true,
-                                    absolute_col: false,
-                                    sheet_name: None,
-                                }));
-                            }
+    /// A reference following `Sheet!`.
+    fn after_sheet(&mut self, sheet: String) -> Result<Token, String> {
+        let word = self.take_while(|c| c.is_ascii_alphanumeric() || c == '$').to_string();
+        if let Some(a) = parse_a1(&word) {
+            let r = CellRef { sheet: Some(sheet), col: a.col, row: a.row, abs_col: a.abs_col, abs_row: a.abs_row };
+            return Ok(self.maybe_spill(r));
+        }
+        if let Some(start) = parse_col_ref(&word)
+            && let Some(end) = self.col_range_end() {
+                return Ok(Token::ColRange { sheet: Some(sheet), start, end });
+            }
+        Err(format!("Invalid reference '{}!{}'", sheet, word))
+    }
 
-                            if let Ok(coord) = CellCoordToken::from_a1(&identifier) {
-                                Ok(Token::CellReference(coord))
-                            } else {
-                                match identifier.to_lowercase().as_str() {
-                                    "true" => Ok(Token::Boolean(true)),
-                                    "false" => Ok(Token::Boolean(false)),
-                                    _ => Ok(Token::Identifier(identifier)),
-                                }
-                            }
-                        }
-                        ':' => Ok(Token::RangeOperator),
-                        '(' => Ok(Token::LeftParen),
-                        ')' => Ok(Token::RightParen),
-                        ',' => Ok(Token::Comma),
-                        '+' => Ok(Token::Plus),
-                        '-' => Ok(Token::Minus),
-                        '*' => Ok(Token::Multiply),
-                        '/' => Ok(Token::Divide),
-                        '^' => Ok(Token::Power),
-                        '&' => Ok(Token::Concatenate),
-                        '=' => Ok(Token::Equal),
-                        '<' => {
-                            if self.chars.peek() == Some(&'=') {
-                                self.chars.next();
-                                Ok(Token::LessThanOrEqual)
-                            } else if self.chars.peek() == Some(&'>') {
-                                self.chars.next();
-                                Ok(Token::NotEqual)
-                            } else {
-                                Ok(Token::LessThan)
-                            }
-                        }
-                        '>' => {
-                            if self.chars.peek() == Some(&'=') {
-                                self.chars.next();
-                                Ok(Token::GreaterThanOrEqual)
-                            } else {
-                                Ok(Token::GreaterThan)
-                            }
-                        }
-                        ' ' | '\t' | '\n' | '\r' => continue,
-                        _ => Err(format!("Unexpected character: {}", c)),
+    /// After a column like `A`, try to read `:B`. Restores position on failure.
+    fn col_range_end(&mut self) -> Option<(u32, bool)> {
+        let save = self.pos;
+        if self.eat(':') {
+            let word = self.take_while(|c| c.is_ascii_alphabetic() || c == '$').to_string();
+            let next_is_digit = self.peek().is_some_and(|c| c.is_ascii_digit());
+            if !next_is_digit
+                && let Some(end) = parse_col_ref(&word) {
+                    return Some(end);
+                }
+        }
+        self.pos = save;
+        None
+    }
+
+    /// The text between `[` and its matching `]` (the reader is on the `[`).
+    /// Inside, `'` escapes the next character, as in Excel's column names.
+    fn bracketed(&mut self) -> Result<String, String> {
+        self.bump(); // [
+        let start = self.pos;
+        let mut depth = 1;
+        while let Some(c) = self.bump() {
+            match c {
+                '\'' => {
+                    self.bump();
+                }
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(self.src[start..self.pos - 1].to_string());
                     }
                 }
-                None => return Ok(Token::EndOfInput),
+                _ => {}
             }
+        }
+        Err("A table reference is missing its closing ']'".to_string())
+    }
+
+    fn word(&mut self) -> Result<Token, String> {
+        let word = self.take_while(|c| is_word_char(c) || c == '\\').to_string();
+        if self.eat('!') {
+            return self.after_sheet(word);
+        }
+        if self.peek() == Some('[') && !word.contains('$') {
+            let spec = self.bracketed()?;
+            return Ok(Token::Structured { table: Some(word), spec });
+        }
+        // `LOG10(` is a function even though LOG10 is also a valid cell.
+        if self.peek() == Some('(') && !word.contains('$') {
+            // Excel files mark newer functions as `_xlfn.CONCAT`.
+            let mut name = word.to_ascii_uppercase();
+            while let Some(rest) = name.strip_prefix("_XLFN.").or_else(|| name.strip_prefix("_XLWS.")) {
+                name = rest.to_string();
+            }
+            return Ok(Token::Func(name));
+        }
+        if let Some(a) = parse_a1(&word) {
+            let r = CellRef { sheet: None, col: a.col, row: a.row, abs_col: a.abs_col, abs_row: a.abs_row };
+            return Ok(self.maybe_spill(r));
+        }
+        if let Some(start) = parse_col_ref(&word)
+            && let Some(end) = self.col_range_end() {
+                return Ok(Token::ColRange { sheet: None, start, end });
+            }
+        if word.eq_ignore_ascii_case("TRUE") {
+            return Ok(Token::Bool(true));
+        }
+        if word.eq_ignore_ascii_case("FALSE") {
+            return Ok(Token::Bool(false));
+        }
+        if word.contains('$') {
+            return Err(format!("Invalid reference '{}'", word));
+        }
+        // Excel files mark LAMBDA and LET parameters as `_xlpm.x`.
+        let word = match word.get(..6) {
+            Some(p) if p.eq_ignore_ascii_case("_xlpm.") && word.len() > 6 => word[6..].to_string(),
+            _ => word,
+        };
+        Ok(Token::Name(word))
+    }
+
+    /// `A1#` is the spill range of A1; a plain `A1` is a cell.
+    fn maybe_spill(&mut self, r: CellRef) -> Token {
+        if self.peek() == Some('#') {
+            self.bump();
+            Token::Spill(r)
+        } else {
+            Token::Ref(r)
         }
     }
 }
@@ -448,174 +329,78 @@ impl<'a> Lexer<'a> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_numbers() {
-        let mut lexer = Lexer::new("123.45");
-        assert_eq!(lexer.next_token().unwrap(), Token::Number(123.45));
-        assert_eq!(lexer.next_token().unwrap(), Token::EndOfInput);
+    fn r(col: u32, row: u32) -> Token {
+        Token::Ref(CellRef { sheet: None, col, row, abs_col: false, abs_row: false })
     }
 
     #[test]
-    fn test_strings() {
-        let mut lexer = Lexer::new("\"Hello World\"");
-        assert_eq!(lexer.next_token().unwrap(), Token::String("Hello World".to_string()));
-        assert_eq!(lexer.next_token().unwrap(), Token::EndOfInput);
+    fn numbers() {
+        assert_eq!(tokenize("1.5e3").unwrap(), vec![Token::Number(1500.0)]);
+        assert_eq!(tokenize(".5").unwrap(), vec![Token::Number(0.5)]);
+        assert_eq!(tokenize("2E-2").unwrap(), vec![Token::Number(0.02)]);
+        assert!(tokenize("1.2.3").is_err());
+        // `1E` with no digits is a number followed by a name, which the parser rejects.
+        assert_eq!(tokenize("1E").unwrap(), vec![Token::Number(1.0), Token::Name("E".into())]);
     }
 
     #[test]
-    fn test_boolean_literals() {
-        let mut lexer = Lexer::new("TRUE FALSE");
-        assert_eq!(lexer.next_token().unwrap(), Token::Boolean(true));
-        assert_eq!(lexer.next_token().unwrap(), Token::Boolean(false));
-        assert_eq!(lexer.next_token().unwrap(), Token::EndOfInput);
-    }
-
-    #[test]
-    fn test_identifiers() {
-        let mut lexer = Lexer::new("SUM");
-        assert_eq!(lexer.next_token().unwrap(), Token::Identifier("SUM".to_string()));
-        assert_eq!(lexer.next_token().unwrap(), Token::EndOfInput);
-    }
-
-    #[test]
-    fn test_cell_references() {
-        let mut lexer = Lexer::new("A1");
-        assert_eq!(lexer.next_token().unwrap(), Token::CellReference(CellCoordToken::new(0, 0)));
-        assert_eq!(lexer.next_token().unwrap(), Token::EndOfInput);
-    }
-
-    #[test]
-    fn test_absolute_references() {
-        let mut lexer = Lexer::new("$A$1");
+    fn references_and_functions() {
+        assert_eq!(tokenize("A1:B2").unwrap(), vec![r(0, 0), Token::Colon, r(1, 1)]);
+        assert_eq!(tokenize("log10(A1)").unwrap()[0], Token::Func("LOG10".into()));
+        assert_eq!(tokenize("_xlfn.CONCAT(A1)").unwrap()[0], Token::Func("CONCAT".into()));
+        assert_eq!(tokenize("_xlfn._xlws.FILTER(A1)").unwrap()[0], Token::Func("FILTER".into()));
+        assert_eq!(tokenize("LOG10").unwrap(), vec![r(8508, 9)]);
         assert_eq!(
-            lexer.next_token().unwrap(),
-            Token::CellReference(CellCoordToken {
-                row: 0,
-                col: 0,
-                absolute_row: true,
-                absolute_col: true,
-                sheet_name: None,
-            })
+            tokenize("$A$1").unwrap(),
+            vec![Token::Ref(CellRef { sheet: None, col: 0, row: 0, abs_col: true, abs_row: true })]
         );
-        assert_eq!(lexer.next_token().unwrap(), Token::EndOfInput);
-    }
-
-    #[test]
-    fn test_mixed_references() {
-        let mut lexer = Lexer::new("A$1");
         assert_eq!(
-            lexer.next_token().unwrap(),
-            Token::CellReference(CellCoordToken {
-                row: 0,
-                col: 0,
-                absolute_row: true,
-                absolute_col: false,
-                sheet_name: None,
-            })
+            tokenize("'My Sheet'!B3").unwrap(),
+            vec![Token::Ref(CellRef { sheet: Some("My Sheet".into()), col: 1, row: 2, abs_col: false, abs_row: false })]
         );
-        assert_eq!(lexer.next_token().unwrap(), Token::EndOfInput);
-    }
-
-    #[test]
-    fn test_ranges() {
-        let mut lexer = Lexer::new("A1:B10");
         assert_eq!(
-            lexer.next_token().unwrap(),
-            Token::CellReference(CellCoordToken {
-                row: 0,
-                col: 0,
-                absolute_row: false,
-                absolute_col: false,
-                sheet_name: None,
-            })
+            tokenize("Data!A:C").unwrap(),
+            vec![Token::ColRange { sheet: Some("Data".into()), start: (0, false), end: (2, false) }]
         );
-        assert_eq!(lexer.next_token().unwrap(), Token::RangeOperator);
         assert_eq!(
-            lexer.next_token().unwrap(),
-            Token::CellReference(CellCoordToken {
-                row: 9,
-                col: 1,
-                absolute_row: false,
-                absolute_col: false,
-                sheet_name: None,
-            })
+            tokenize("SUM(B:B)").unwrap()[2],
+            Token::ColRange { sheet: None, start: (1, false), end: (1, false) }
         );
-        assert_eq!(lexer.next_token().unwrap(), Token::EndOfInput);
     }
 
     #[test]
-    fn test_sheet_references() {
-        let mut lexer = Lexer::new("Sheet1!A1");
-        let token = lexer.next_token().unwrap();
-        match token {
-            Token::CellReference(coord) => {
-                assert_eq!(coord.row, 0);
-                assert_eq!(coord.col, 0);
-                assert_eq!(coord.sheet_name, Some("Sheet1".to_string()));
-            }
-            _ => panic!("Expected CellReference token"),
-        }
-        assert_eq!(lexer.next_token().unwrap(), Token::EndOfInput);
+    fn operators_strings_errors() {
+        assert_eq!(
+            tokenize("a<>b<=c>=d").unwrap().iter().filter(|t| matches!(t, Token::Ne | Token::Le | Token::Ge)).count(),
+            3
+        );
+        assert_eq!(tokenize("\"say \"\"hi\"\"\"").unwrap(), vec![Token::Text("say \"hi\"".into())]);
+        assert!(tokenize("\"open").is_err());
+        assert_eq!(tokenize("#n/a").unwrap(), vec![Token::Error(ErrorKind::NA)]);
+        assert_eq!(tokenize("50%").unwrap(), vec![Token::Number(50.0), Token::Percent]);
+        assert_eq!(tokenize("true").unwrap(), vec![Token::Bool(true)]);
+        assert_eq!(tokenize("@A1").unwrap()[0], Token::At);
+        assert_eq!(tokenize("{1;2}").unwrap()[2], Token::Semicolon);
+        assert_eq!(tokenize("A1#").unwrap(), vec![Token::Spill(CellRef { sheet: None, col: 0, row: 0, abs_col: false, abs_row: false })]);
+        assert_eq!(tokenize("_xlpm.x").unwrap(), vec![Token::Name("x".into())]);
+        assert!(tokenize("A1 ! 2").is_err());
     }
 
     #[test]
-    fn test_quoted_sheet_references() {
-        let mut lexer = Lexer::new("'My Sheet'!Z20");
-        let token = lexer.next_token().unwrap();
-        match token {
-            Token::CellReference(coord) => {
-                assert_eq!(coord.row, 19);
-                assert_eq!(coord.col, 25);
-                assert_eq!(coord.sheet_name, Some("My Sheet".to_string()));
-            }
-            _ => panic!("Expected CellReference token"),
-        }
-        assert_eq!(lexer.next_token().unwrap(), Token::EndOfInput);
-    }
-
-    #[test]
-    fn test_multi_letter_columns() {
-        let mut lexer = Lexer::new("AA20");
-        let token = lexer.next_token().unwrap();
-        match token {
-            Token::CellReference(coord) => {
-                assert_eq!(coord.row, 19);
-                assert_eq!(coord.col, 26);
-            }
-            _ => panic!("Expected CellReference token"),
-        }
-        assert_eq!(lexer.next_token().unwrap(), Token::EndOfInput);
-    }
-
-    #[test]
-    fn test_absolute_column() {
-        let mut lexer = Lexer::new("$AA20");
-        let token = lexer.next_token().unwrap();
-        match token {
-            Token::CellReference(coord) => {
-                assert_eq!(coord.row, 19);
-                assert_eq!(coord.col, 26);
-                assert_eq!(coord.absolute_col, true);
-                assert_eq!(coord.absolute_row, false);
-            }
-            _ => panic!("Expected CellReference token"),
-        }
-        assert_eq!(lexer.next_token().unwrap(), Token::EndOfInput);
-    }
-
-    #[test]
-    fn test_absolute_row() {
-        let mut lexer = Lexer::new("AA$20");
-        let token = lexer.next_token().unwrap();
-        match token {
-            Token::CellReference(coord) => {
-                assert_eq!(coord.row, 19);
-                assert_eq!(coord.col, 26);
-                assert_eq!(coord.absolute_col, false);
-                assert_eq!(coord.absolute_row, true);
-            }
-            _ => panic!("Expected CellReference token"),
-        }
-        assert_eq!(lexer.next_token().unwrap(), Token::EndOfInput);
+    fn structured_references() {
+        assert_eq!(
+            tokenize("Sales[Amount]").unwrap(),
+            vec![Token::Structured { table: Some("Sales".into()), spec: "Amount".into() }]
+        );
+        assert_eq!(
+            tokenize("SUM(Sales[[#Data],[Unit Price]])").unwrap()[2],
+            Token::Structured { table: Some("Sales".into()), spec: "[#Data],[Unit Price]".into() }
+        );
+        assert_eq!(tokenize("[@Qty]*2").unwrap()[0], Token::Structured { table: None, spec: "@Qty".into() });
+        assert_eq!(
+            tokenize("T[Price '[USD']]").unwrap(),
+            vec![Token::Structured { table: Some("T".into()), spec: "Price '[USD']".into() }]
+        );
+        assert!(tokenize("T[open").is_err());
     }
 }
