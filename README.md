@@ -5,8 +5,9 @@
 <h1 align="center">PotatoSheet</h1>
 
 <p align="center">
-  A spreadsheet app written in Rust, with a desktop window <em>and</em> a keyboard-driven terminal UI,
-  both running on the same workbook and formula engine.
+  <strong>A real spreadsheet for potato computers.</strong><br>
+  Opens and saves Excel files, starts in a blink and stays smooth on old laptops,
+  cheap netbooks and anything else that struggles with modern office apps.
 </p>
 
 <p align="center">
@@ -16,12 +17,29 @@
 
 ---
 
-PotatoSheet opens and saves real Excel and OpenDocument files, works out Excel-style formulas (dynamic arrays and `LAMBDA` included), and adds tools Excel doesn't have, such as SQL queries over your sheets, fuzzy matching and cell-by-cell comparisons with earlier versions.
+## Why PotatoSheet?
+
+Office suites keep getting heavier. On a ten-year-old laptop, a 4 GB Chromebook running Linux or a school netbook, opening a spreadsheet can take a minute, and scrolling can stutter. **PotatoSheet exists so these machines can still do real spreadsheet work.**
+
+It is one small native program with no runtime, browser engine or account to sign in to. It opens and saves the same `.xlsx` files as Microsoft Excel, keeps their formatting, and works out Excel-style formulas (dynamic arrays and `LAMBDA` included). On a machine with no window system at all, or over SSH, the same spreadsheet runs in a terminal.
+
+### Built for slow machines
+
+- **Small and native.** A single Rust binary, built with full link-time optimisation. There is no Electron and no web view.
+- **Light on the graphics card.** The desktop app draws with plain OpenGL (`glow`) instead of newer graphics APIs, so it runs on old integrated graphics too.
+- **Only draws what you see.** The grid lays out and paints only the visible cells, so a sheet with 100,000 rows scrolls as smoothly as one with 10.
+- **Calm when idle.** Nothing is redrawn while nothing changes, so the CPU and battery are left alone.
+- **Incremental recalculation.** Editing a cell only recalculates the formulas that depend on it.
+- **Pictures are decoded once** and kept at screen size, not at full camera resolution.
+- **Compressed files.** Saved `.xlsx` and `.ods` files are deflated like Excel's own, so they stay small on slow disks and USB sticks.
 
 ## Highlights
 
-- **Two ways to work.** A desktop app with a ribbon (egui) and a fast terminal UI with vim-style keys and `:` commands. Both use the same engine, undo history and settings.
-- **Real files.** Opens `.xlsx`, `.xlsm`, `.xls`, `.xlsb`, `.ods`, `.csv`, `.tsv`, `.txt` and `.json`. Saves `.xlsx`, `.ods`, `.csv`, `.tsv` and `.json`. The xlsx output keeps formulas, names, tables, filters, validation, conditional formats, notes and protection.
+- **Two ways to work.** A desktop app with a full ribbon, File view and command search (egui) and a fast terminal UI with vim-style keys and `:` commands. Both use the same engine, undo history and settings.
+- **Real files.** Opens `.xlsx`, `.xlsm`, `.xls`, `.xlsb`, `.ods`, `.csv`, `.tsv`, `.txt` and `.json`. Saves `.xlsx`, `.ods`, `.csv`, `.tsv` and `.json`. Excel files keep their formulas, cell formatting, column widths and row heights, merged cells, frozen panes, pictures, names, tables, filters, validation, conditional formats, notes and protection, both when they are opened and when they are saved.
+- **Formatting like Excel.** Fonts (bold, italic, underline, strikethrough, size, colour), fill colours with Excel's theme palette, borders, alignment, indent, wrapped text, merge & center, number formats (currency, percent, dates, custom codes) and the Format Painter. `Ctrl+1` opens Format Cells.
+- **Pictures.** Insert PNG, JPEG, GIF and BMP pictures, then move, resize, layer and delete them. Pictures in Excel files are shown and saved back.
+- **Rows and columns.** Insert and delete rows and columns (formulas, names, tables, rules, merges and pictures move with them), resize them by dragging or by typing a size, AutoFit, hide and unhide. Freeze panes keeps headings in view.
 - **A serious formula engine.** Around 400 functions, dynamic arrays that spill, `LET` and `LAMBDA`, structured table references, regular expressions and incremental recalculation with cycle detection.
 - **Data tools.** Sort, AutoFilter, remove duplicates, data validation with drop-down lists, conditional formatting (including colour scales and data bars), text to columns, Flash Fill, Goal Seek and pivot tables.
 - **Review and audit.** Trace precedents and dependents, find where an error starts, step through a formula like Excel's *Evaluate Formula*, list circular references, add cell notes, and protect sheets and workbooks with Excel-compatible passwords.
@@ -53,7 +71,9 @@ cargo run --release --bin gui
 cargo run --release -- path/to/book.xlsx
 ```
 
-The first build compiles `eframe`/`wgpu` and takes a few minutes; later builds are quick.
+The first release build takes a few minutes, because it optimises the whole program at once; later builds are quick. Build in `--release` mode for everyday use: it is what makes PotatoSheet fast on slow hardware.
+
+**Old or weak machine?** Build on a faster computer with the same operating system if you have one, and copy the single file `target/release/gui` (`gui.exe` on Windows) over.
 
 **Linux:** **Open** and **Save As** use the desktop's own file window through `zenity` (GNOME/GTK) or `kdialog` (KDE). Without either, PotatoSheet shows its own folder browser.
 
@@ -65,8 +85,19 @@ The first build compiles `eframe`/`wgpu` and takes a few minutes; later builds a
 - Shift+click, Shift+arrows or dragging select a range. The status bar shows its sum, average and count.
 - `Ctrl+C` / `Ctrl+X` / `Ctrl+V` copy and paste as tab-separated text, so data moves to and from Excel or Google Sheets.
 - `Ctrl+Z` / `Ctrl+Y` undo and redo. `Ctrl+O`, `Ctrl+S` and `Ctrl+Shift+S` open and save through your system's file window.
-- The ribbon tabs are **Home**, **Formulas**, **Data** (sort, filter, validation, conditional formatting, pivots…), **Review** (notes, tracing, Evaluate Formula, protection, snapshots) and **View**.
+- The window has a spreadsheet-style layout:
+  - **Title bar:** AutoSave switch, quick Save/Undo/Redo buttons, the file name with its saved state, and a command search (`Alt+Q`, or `Option+Q` on macOS). The search runs commands, jumps to cells or names (`B12`, `Sales`) and inserts functions.
+  - **File view:** start page with templates (budget, to-do list, loan calculator, sales tracker, grade book) and recent files, plus Open, Info (properties and protection), Save As in any format, and Export.
+  - **Ribbon tabs:** **Home**, **Insert**, **Formulas** (function library by category, names, auditing), **Data** (sort, filter, validation, Flash Fill, What-If, pivots…), **Review** (notes, protection, snapshots and comparison), **View** (gridlines, headings, zoom, themes) and **Help**. Double-click a tab, or press `Ctrl+F1`, to collapse the ribbon.
+  - **Formula bar:** name box with a list of names and tables, Cancel/Enter/Insert Function buttons, and an expand toggle for long formulas.
+  - **Bottom bar:** sheet tabs you can drag to reorder, colour and rename; the status bar shows the selection's figures (right-click to choose them) and a zoom slider. `Ctrl` + mouse wheel zooms too.
+- **Formatting:** the **Home** tab has the Font, Alignment and Number groups: `Ctrl+B` / `Ctrl+I` / `Ctrl+U` bold, italic and underline, `Ctrl+5` strikethrough, `Ctrl+Shift+4` currency, `Ctrl+Shift+5` percent, `Ctrl+Shift+1` thousands separators, and `Ctrl+1` for every option. **Format Painter** copies a cell's look to the cells you select next.
+- **Rows and columns:** `Ctrl+Shift+=` inserts rows (or columns, when whole columns are selected) and `Ctrl+-` deletes them. Drag a heading's edge to resize it, double-click the edge to fit the contents, and right-click a heading to insert, delete, hide, unhide or type a size. **View ▸ Freeze Panes** keeps the rows above and the columns left of the active cell in view.
+- **Pictures:** **Insert ▸ Pictures** puts a picture at the active cell. Drag it to move it, drag its corner to resize it (hold `Shift` to change its shape), and right-click it to bring it to the front, send it to the back, reset its size or delete it. `Delete` removes the selected picture.
+- Drag the **fill handle**, the small square at the corner of the selection, to copy cells or continue a series (1, 2 → 3, 4…). `Ctrl+D` / `Ctrl+R` fill down and right.
+- More keys: `Ctrl+F` find, `Ctrl+H` replace, `Ctrl+G` / `F5` go to, `Ctrl+T` table, `Ctrl+Shift+L` filter, `Alt+=` AutoSum, `Ctrl+E` Flash Fill, `Shift+F3` insert function, `Ctrl+F3` name manager, `Shift+F11` new sheet, ``Ctrl+` `` show formulas, `F1` all shortcuts. On macOS `Cmd` replaces `Ctrl`, except for `Ctrl+H`, ``Ctrl+` `` and `Ctrl+F1`, which use the Control key.
 - Right-click a cell, a row header or a sheet tab for more actions. `Shift+F2` adds a note.
+- On Windows and Linux the app draws its own title bar and window buttons. Set `POTATOSHEET_NATIVE_FRAME=1` to use the system's window frame instead.
 
 ### Terminal UI
 
@@ -103,7 +134,7 @@ src/
 ├── formula/     lexer, parser, evaluator, ~400 functions, regex, SQL, dialects
 ├── tools/       sort, filter, dedupe, validation, conditional formats, pivots, goal seek, …
 ├── audit/       tracing, step-by-step evaluation, snapshots, workbook diff
-├── io/          xlsx / ods / csv / json readers and writers (own ZIP, DEFLATE and XML code)
+├── io/          xlsx / ods / csv / json readers and writers (own ZIP and XML code)
 ├── app/         AppState: selection, editing, undo, commands (shared by both front-ends)
 ├── ui.rs        terminal UI
 ├── settings.rs  user settings (TOML)
@@ -130,9 +161,14 @@ cargo clippy --all-targets    # lints (kept warning-free)
 
 ## Known limits
 
-- Cell formatting (fonts, number formats, borders), column widths and charts are not saved to files yet.
-- Rows and columns cannot be inserted or deleted yet.
-- Macros are never run, and are not kept when saving.
+PotatoSheet covers the everyday work most people do in Excel, but not all of Excel yet. Being honest about the gaps:
+
+- **Charts, shapes and text boxes** are not drawn, and are dropped when an Excel file is saved again (pictures are kept). You are told when this happens.
+- **Macros and VBA** are never run, and are not kept when saving.
+- **Printing** and page setup are not available yet: export to CSV or open the saved `.xlsx` elsewhere to print.
+- **`.ods` files** keep their data, formulas and rules, but not their cell formatting yet. Use `.xlsx` to keep formatting.
+- **Fonts:** the font name is kept in the file, but cells are drawn with PotatoSheet's own font (or its monospace font for Courier and Consolas).
+- Columns cannot be inserted or deleted inside a table, and validation and conditional-format *formulas* do not adjust when rows or columns are inserted (their ranges do).
 - Sheet protection prevents accidental changes, as in Excel. It is not encryption.
 
 ## License

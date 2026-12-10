@@ -46,9 +46,15 @@ fn dos_time(now: SystemTime) -> (u16, u16) {
 struct Entry {
     name: String,
     crc: u32,
+    /// 0 stored, 8 deflated.
+    method: u16,
+    packed: u32,
     size: u32,
     offset: u32,
 }
+
+/// Compression level: fast, and most of the size saving (XML shrinks ~10x).
+const LEVEL: u8 = 5;
 
 pub struct ZipWriter {
     out: Vec<u8>,
@@ -77,25 +83,33 @@ impl ZipWriter {
         self.out.extend_from_slice(&v.to_le_bytes());
     }
 
-    /// Add a file. Names use `/` and are written as UTF-8.
+    /// Add a file, compressed when that makes it smaller. Names use `/`
+    /// and are written as UTF-8.
     pub fn add(&mut self, name: &str, data: &[u8]) -> Result<(), String> {
         let size = u32::try_from(data.len()).map_err(|_| format!("'{}' is too large for a ZIP file", name))?;
         let offset = u32::try_from(self.out.len()).map_err(|_| "The file is too large (over 4 GB)".to_string())?;
         let crc = crc32(data);
+        // Pictures are compressed already; small parts are not worth it.
+        let deflated = (data.len() > 256).then(|| miniz_oxide::deflate::compress_to_vec(data, LEVEL)).filter(|d| d.len() < data.len());
+        let (method, body): (u16, &[u8]) = match &deflated {
+            Some(d) => (8, d),
+            None => (0, data),
+        };
+        let packed = body.len() as u32;
         self.u32(0x0403_4b50); // local file header
         self.u16(20); // version needed
         self.u16(0x0800); // UTF-8 names
-        self.u16(0); // stored
+        self.u16(method);
         self.u16(self.time);
         self.u16(self.date);
         self.u32(crc);
-        self.u32(size);
+        self.u32(packed);
         self.u32(size);
         self.u16(name.len() as u16);
         self.u16(0); // extra length
         self.out.extend_from_slice(name.as_bytes());
-        self.out.extend_from_slice(data);
-        self.entries.push(Entry { name: name.to_string(), crc, size, offset });
+        self.out.extend_from_slice(body);
+        self.entries.push(Entry { name: name.to_string(), crc, method, packed, size, offset });
         Ok(())
     }
 
@@ -111,11 +125,11 @@ impl ZipWriter {
             self.u16(20); // version made by
             self.u16(20); // version needed
             self.u16(0x0800);
-            self.u16(0);
+            self.u16(e.method);
             self.u16(self.time);
             self.u16(self.date);
             self.u32(e.crc);
-            self.u32(e.size);
+            self.u32(e.packed);
             self.u32(e.size);
             self.u16(e.name.len() as u16);
             self.u16(0); // extra
@@ -199,9 +213,21 @@ impl<'a> ZipReader<'a> {
         let body = self.data.get(start..start + packed).ok_or_else(bad)?;
         match method {
             0 => Ok(Some(body.to_vec())),
-            8 => super::inflate::inflate(body, *size).map(Some),
+            8 => {
+                let out = miniz_oxide::inflate::decompress_to_vec_with_limit(body, size.saturating_add(1)).map_err(|_| bad())?;
+                if out.len() != *size {
+                    return Err(bad());
+                }
+                Ok(Some(out))
+            }
             m => Err(format!("'{}' uses an unsupported compression method ({})", name, m)),
         }
+    }
+
+    /// Names of the entries, in archive order.
+    #[cfg(test)]
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|e| e.0.as_str())
     }
 
     /// The bytes of `name` as text.
@@ -213,6 +239,17 @@ impl<'a> ZipReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compresses_and_reads_back() {
+        let text = "<row><c r=\"A1\"><v>1</v></c></row>".repeat(500);
+        let mut z = ZipWriter::new();
+        z.add("sheet.xml", text.as_bytes()).unwrap();
+        let bytes = z.finish().unwrap();
+        assert!(bytes.len() < text.len() / 5, "{} bytes", bytes.len());
+        let r = ZipReader::new(&bytes).unwrap();
+        assert_eq!(r.read_text("sheet.xml").unwrap().unwrap(), text);
+    }
 
     #[test]
     fn reads_back() {

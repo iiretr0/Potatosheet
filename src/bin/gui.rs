@@ -9,39 +9,61 @@ mod data_dialogs;
 mod review_dialogs;
 #[path = "gui/native_dialog.rs"]
 mod native_dialog;
+#[path = "gui/icons.rs"]
+mod icons;
+#[path = "gui/commands.rs"]
+mod commands;
+#[path = "gui/ribbon.rs"]
+mod ribbon;
+#[path = "gui/titlebar.rs"]
+mod titlebar;
+#[path = "gui/backstage.rs"]
+mod backstage;
+#[path = "gui/extra_dialogs.rs"]
+mod extra_dialogs;
+#[path = "gui/recent.rs"]
+mod recent;
+#[path = "gui/templates.rs"]
+mod templates;
+#[path = "gui/grid.rs"]
+mod grid;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, Event, FontId, Id, Key,
-    Layout, Modifiers, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle,
-    TextureOptions, UiBuilder, Vec2, ViewportCommand, Visuals,
+    self, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, Event, FontId, Id, Key, Layout, Modifiers, Pos2,
+    Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, UiBuilder, Vec2, ViewportCommand, Visuals,
 };
 use eframe::egui::text::{CCursor, CCursorRange};
 use potatosheet::bidi;
 use potatosheet::app::{AppState, CellKind, CellView, MAX_COL, MAX_ROW, TAB_COLORS, col_label};
+use potatosheet::formula::ast::Bounds;
 use potatosheet::io::{ExportMode, FileFormat};
 use potatosheet::settings::{GridFont, Theme};
 use settings_dialog::SettingsDialog;
-use data_dialogs::{
-    DataDialog, DedupeDialog, FilterPopup, FormatDialog, GoalDialog, ListPopup, PivotDialog, SortDialog,
-    SplitDialog, ValidationDialog,
-};
-use native_dialog::{Outcome, Picker, OPEN_EXTENSIONS};
-use review_dialogs::{NoteDialog, PasswordAction, PasswordDialog, ProtectDialog, ReviewDialog, SnapshotDialog};
+use data_dialogs::{DataDialog, FilterPopup, ListPopup};
+use native_dialog::{Outcome, Picker, PICTURES, SPREADSHEETS};
+use review_dialogs::{NoteDialog, ReviewDialog};
 use potatosheet::audit::diff::Change;
+use backstage::{BackPage, BookStats};
+use commands::{keys_text, Cmd, ZOOM_RANGE};
+use extra_dialogs::Extra;
+use icons::{Icon, Ink};
+use recent::Recent;
+use ribbon::RibbonTab;
+use titlebar::{Search, TITLE_H};
 
 const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../assets/potatosheet.png");
 
-const HEADER_HEIGHT: f32 = 24.0;
-const MIN_COL_WIDTH: f32 = 28.0;
+const HEADER_HEIGHT: f32 = 22.0;
 const RESIZE_GRAB: f32 = 4.0;
 
 // ------------------------------------------------------------------ theme
 
-/// Colours taken from the potato logo: cream paper, golden skin, brown outline.
+/// The app's colours. Light and Dark follow Excel's green; Warm keeps the
+/// potato logo's golden orange.
 struct Palette {
     chrome_bg: Color32,
     chrome_text: Color32,
@@ -50,9 +72,17 @@ struct Palette {
     border: Color32,
     button_bg: Color32,
     button_hover: Color32,
+    button_pressed: Color32,
     accent: Color32,
     accent_strong: Color32,
     on_accent: Color32,
+    /// Title bar, File menu and the File tab.
+    brand: Color32,
+    brand_strong: Color32,
+    on_brand: Color32,
+    on_brand_subtle: Color32,
+    ribbon_bg: Color32,
+    tab_text_active: Color32,
     header_bg: Color32,
     header_active_bg: Color32,
     header_text: Color32,
@@ -63,111 +93,188 @@ struct Palette {
     selection_fill: Color32,
     error_text: Color32,
     tab_bar_bg: Color32,
-    tab_inactive_bg: Color32,
     tab_active_bg: Color32,
+    table_header: Color32,
+    table_header_text: Color32,
+    table_band: Color32,
+    icon_fg: Color32,
+    icon_paper: Color32,
+    icon_green: Color32,
+    icon_blue: Color32,
+    icon_red: Color32,
+    icon_amber: Color32,
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> Color32 {
+    Color32::from_rgb(r, g, b)
 }
 
 fn palette(theme: Theme) -> Palette {
-        match theme {
-            Theme::Light => Palette {
-                chrome_bg: Color32::from_rgb(247, 247, 248),
-                chrome_text: Color32::from_rgb(32, 33, 36),
-                chrome_subtle: Color32::from_rgb(110, 114, 120),
-                toolbar_bg: Color32::from_rgb(247, 247, 248),
-                border: Color32::from_rgb(222, 224, 228),
-                button_bg: Color32::WHITE,
-                button_hover: Color32::from_rgb(236, 238, 241),
-                accent: Color32::from_rgb(232, 145, 45),
-                accent_strong: Color32::from_rgb(200, 116, 24),
-                on_accent: Color32::WHITE,
-                header_bg: Color32::from_rgb(243, 244, 246),
-                header_active_bg: Color32::from_rgb(253, 236, 214),
-                header_text: Color32::from_rgb(95, 99, 104),
-                header_active_text: Color32::from_rgb(32, 33, 36),
-                cell_bg: Color32::WHITE,
-                cell_text: Color32::from_rgb(32, 33, 36),
-                grid_line: Color32::from_rgb(228, 230, 233),
-                selection_fill: Color32::from_rgba_unmultiplied(232, 145, 45, 30),
-                error_text: Color32::from_rgb(200, 40, 40),
-                tab_bar_bg: Color32::from_rgb(243, 244, 246),
-                tab_inactive_bg: Color32::from_rgb(243, 244, 246),
-                tab_active_bg: Color32::WHITE,
-            },
-            Theme::Dark => Palette {
-                chrome_bg: Color32::from_rgb(32, 33, 36),
-                chrome_text: Color32::from_rgb(230, 232, 235),
-                chrome_subtle: Color32::from_rgb(150, 155, 162),
-                toolbar_bg: Color32::from_rgb(32, 33, 36),
-                border: Color32::from_rgb(58, 60, 65),
-                button_bg: Color32::from_rgb(45, 47, 51),
-                button_hover: Color32::from_rgb(60, 63, 68),
-                accent: Color32::from_rgb(240, 160, 70),
-                accent_strong: Color32::from_rgb(255, 185, 105),
-                on_accent: Color32::from_rgb(25, 25, 25),
-                header_bg: Color32::from_rgb(40, 42, 46),
-                header_active_bg: Color32::from_rgb(58, 61, 66),
-                header_text: Color32::from_rgb(160, 165, 172),
-                header_active_text: Color32::from_rgb(255, 185, 105),
-                cell_bg: Color32::from_rgb(26, 27, 30),
-                cell_text: Color32::from_rgb(230, 232, 235),
-                grid_line: Color32::from_rgb(48, 50, 54),
-                selection_fill: Color32::from_rgba_unmultiplied(240, 160, 70, 40),
-                error_text: Color32::from_rgb(255, 110, 100),
-                tab_bar_bg: Color32::from_rgb(40, 42, 46),
-                tab_inactive_bg: Color32::from_rgb(40, 42, 46),
-                tab_active_bg: Color32::from_rgb(26, 27, 30),
-            },
-            // Black on white with strong lines and a deep blue selection.
-            Theme::HighContrast => Palette {
-                chrome_bg: Color32::BLACK,
-                chrome_text: Color32::WHITE,
-                chrome_subtle: Color32::from_rgb(255, 221, 0),
-                toolbar_bg: Color32::WHITE,
-                border: Color32::BLACK,
-                button_bg: Color32::WHITE,
-                button_hover: Color32::from_rgb(255, 230, 0),
-                accent: Color32::from_rgb(0, 60, 200),
-                accent_strong: Color32::from_rgb(0, 40, 150),
-                on_accent: Color32::WHITE,
-                header_bg: Color32::from_rgb(228, 228, 228),
-                header_active_bg: Color32::from_rgb(0, 60, 200),
-                header_text: Color32::BLACK,
-                header_active_text: Color32::WHITE,
-                cell_bg: Color32::WHITE,
-                cell_text: Color32::BLACK,
-                grid_line: Color32::from_rgb(110, 110, 110),
-                selection_fill: Color32::from_rgba_unmultiplied(0, 60, 200, 50),
-                error_text: Color32::from_rgb(180, 0, 0),
-                tab_bar_bg: Color32::from_rgb(228, 228, 228),
-                tab_inactive_bg: Color32::from_rgb(205, 205, 205),
-                tab_active_bg: Color32::WHITE,
-            },
-            // Soft cream and sepia with little blue light, for long days.
-            Theme::Warm => Palette {
-                chrome_bg: Color32::from_rgb(246, 239, 224),
-                chrome_text: Color32::from_rgb(58, 50, 42),
-                chrome_subtle: Color32::from_rgb(128, 116, 100),
-                toolbar_bg: Color32::from_rgb(246, 239, 224),
-                border: Color32::from_rgb(224, 212, 190),
-                button_bg: Color32::from_rgb(252, 247, 236),
-                button_hover: Color32::from_rgb(240, 228, 204),
-                accent: Color32::from_rgb(214, 128, 48),
-                accent_strong: Color32::from_rgb(176, 98, 26),
-                on_accent: Color32::WHITE,
-                header_bg: Color32::from_rgb(240, 231, 212),
-                header_active_bg: Color32::from_rgb(246, 222, 186),
-                header_text: Color32::from_rgb(110, 98, 84),
-                header_active_text: Color32::from_rgb(58, 50, 42),
-                cell_bg: Color32::from_rgb(252, 247, 236),
-                cell_text: Color32::from_rgb(58, 50, 42),
-                grid_line: Color32::from_rgb(232, 222, 202),
-                selection_fill: Color32::from_rgba_unmultiplied(214, 128, 48, 36),
-                error_text: Color32::from_rgb(180, 50, 30),
-                tab_bar_bg: Color32::from_rgb(240, 231, 212),
-                tab_inactive_bg: Color32::from_rgb(240, 231, 212),
-                tab_active_bg: Color32::from_rgb(252, 247, 236),
-            },
-        }
+    match theme {
+        Theme::Light => Palette {
+            chrome_bg: rgb(243, 243, 243),
+            chrome_text: rgb(36, 36, 36),
+            chrome_subtle: rgb(96, 96, 96),
+            toolbar_bg: rgb(243, 243, 243),
+            border: rgb(218, 218, 218),
+            button_bg: Color32::WHITE,
+            button_hover: rgb(234, 234, 234),
+            button_pressed: rgb(214, 214, 214),
+            accent: rgb(16, 124, 65),
+            accent_strong: rgb(12, 100, 52),
+            on_accent: Color32::WHITE,
+            brand: rgb(33, 115, 70),
+            brand_strong: rgb(24, 92, 55),
+            on_brand: Color32::WHITE,
+            on_brand_subtle: rgb(206, 232, 215),
+            ribbon_bg: Color32::WHITE,
+            tab_text_active: rgb(16, 124, 65),
+            header_bg: rgb(245, 245, 245),
+            header_active_bg: rgb(222, 222, 222),
+            header_text: rgb(80, 80, 80),
+            header_active_text: rgb(16, 124, 65),
+            cell_bg: Color32::WHITE,
+            cell_text: rgb(20, 20, 20),
+            grid_line: rgb(226, 226, 226),
+            selection_fill: Color32::from_rgba_unmultiplied(16, 124, 65, 26),
+            error_text: rgb(200, 40, 40),
+            tab_bar_bg: rgb(243, 243, 243),
+            tab_active_bg: Color32::WHITE,
+            table_header: rgb(33, 115, 70),
+            table_header_text: Color32::WHITE,
+            table_band: rgb(226, 239, 218),
+            icon_fg: rgb(66, 66, 66),
+            icon_paper: Color32::WHITE,
+            icon_green: rgb(33, 135, 80),
+            icon_blue: rgb(30, 110, 200),
+            icon_red: rgb(205, 50, 50),
+            icon_amber: rgb(232, 165, 40),
+        },
+        Theme::Dark => Palette {
+            chrome_bg: rgb(32, 32, 32),
+            chrome_text: rgb(232, 232, 232),
+            chrome_subtle: rgb(160, 160, 160),
+            toolbar_bg: rgb(32, 32, 32),
+            border: rgb(62, 62, 62),
+            button_bg: rgb(48, 48, 48),
+            button_hover: rgb(58, 58, 58),
+            button_pressed: rgb(72, 72, 72),
+            accent: rgb(76, 182, 117),
+            accent_strong: rgb(120, 210, 150),
+            on_accent: rgb(12, 12, 12),
+            brand: rgb(22, 80, 48),
+            brand_strong: rgb(16, 62, 37),
+            on_brand: rgb(240, 240, 240),
+            on_brand_subtle: rgb(170, 205, 182),
+            ribbon_bg: rgb(43, 43, 43),
+            tab_text_active: rgb(120, 210, 150),
+            header_bg: rgb(38, 38, 38),
+            header_active_bg: rgb(58, 58, 58),
+            header_text: rgb(170, 170, 170),
+            header_active_text: rgb(120, 210, 150),
+            cell_bg: rgb(26, 26, 26),
+            cell_text: rgb(232, 232, 232),
+            grid_line: rgb(52, 52, 52),
+            selection_fill: Color32::from_rgba_unmultiplied(76, 182, 117, 40),
+            error_text: rgb(255, 110, 100),
+            tab_bar_bg: rgb(32, 32, 32),
+            tab_active_bg: rgb(26, 26, 26),
+            table_header: rgb(30, 100, 62),
+            table_header_text: rgb(240, 240, 240),
+            table_band: rgb(34, 48, 39),
+            icon_fg: rgb(214, 214, 214),
+            icon_paper: rgb(52, 52, 52),
+            icon_green: rgb(90, 195, 130),
+            icon_blue: rgb(100, 165, 240),
+            icon_red: rgb(240, 100, 95),
+            icon_amber: rgb(240, 185, 70),
+        },
+        // Black on white with strong lines and a deep blue accent.
+        Theme::HighContrast => Palette {
+            chrome_bg: Color32::WHITE,
+            chrome_text: Color32::BLACK,
+            chrome_subtle: rgb(40, 40, 40),
+            toolbar_bg: Color32::WHITE,
+            border: Color32::BLACK,
+            button_bg: Color32::WHITE,
+            button_hover: rgb(255, 230, 0),
+            button_pressed: rgb(255, 200, 0),
+            accent: rgb(0, 60, 200),
+            accent_strong: rgb(0, 40, 150),
+            on_accent: Color32::WHITE,
+            brand: Color32::BLACK,
+            brand_strong: rgb(50, 50, 50),
+            on_brand: Color32::WHITE,
+            on_brand_subtle: rgb(255, 221, 0),
+            ribbon_bg: Color32::WHITE,
+            tab_text_active: rgb(0, 40, 150),
+            header_bg: rgb(228, 228, 228),
+            header_active_bg: rgb(0, 60, 200),
+            header_text: Color32::BLACK,
+            header_active_text: Color32::WHITE,
+            cell_bg: Color32::WHITE,
+            cell_text: Color32::BLACK,
+            grid_line: rgb(110, 110, 110),
+            selection_fill: Color32::from_rgba_unmultiplied(0, 60, 200, 50),
+            error_text: rgb(180, 0, 0),
+            tab_bar_bg: rgb(228, 228, 228),
+            tab_active_bg: Color32::WHITE,
+            table_header: Color32::BLACK,
+            table_header_text: Color32::WHITE,
+            table_band: rgb(225, 225, 225),
+            icon_fg: Color32::BLACK,
+            icon_paper: Color32::WHITE,
+            icon_green: rgb(0, 110, 40),
+            icon_blue: rgb(0, 60, 200),
+            icon_red: rgb(180, 0, 0),
+            icon_amber: rgb(190, 120, 0),
+        },
+        // Soft cream and sepia with little blue light, and the potato's gold.
+        Theme::Warm => Palette {
+            chrome_bg: rgb(244, 236, 220),
+            chrome_text: rgb(58, 50, 42),
+            chrome_subtle: rgb(128, 116, 100),
+            toolbar_bg: rgb(244, 236, 220),
+            border: rgb(222, 208, 184),
+            button_bg: rgb(252, 247, 236),
+            button_hover: rgb(236, 224, 200),
+            button_pressed: rgb(226, 210, 180),
+            accent: rgb(206, 120, 40),
+            accent_strong: rgb(170, 92, 22),
+            on_accent: Color32::WHITE,
+            brand: rgb(150, 86, 32),
+            brand_strong: rgb(122, 68, 24),
+            on_brand: rgb(255, 248, 236),
+            on_brand_subtle: rgb(240, 212, 170),
+            ribbon_bg: rgb(252, 247, 236),
+            tab_text_active: rgb(170, 92, 22),
+            header_bg: rgb(240, 231, 212),
+            header_active_bg: rgb(232, 214, 182),
+            header_text: rgb(110, 98, 84),
+            header_active_text: rgb(150, 80, 20),
+            cell_bg: rgb(252, 247, 236),
+            cell_text: rgb(58, 50, 42),
+            grid_line: rgb(232, 222, 202),
+            selection_fill: Color32::from_rgba_unmultiplied(206, 120, 40, 36),
+            error_text: rgb(180, 50, 30),
+            tab_bar_bg: rgb(244, 236, 220),
+            tab_active_bg: rgb(252, 247, 236),
+            table_header: rgb(170, 100, 40),
+            table_header_text: rgb(255, 250, 240),
+            table_band: rgb(245, 230, 205),
+            icon_fg: rgb(84, 72, 60),
+            icon_paper: rgb(255, 251, 243),
+            icon_green: rgb(70, 130, 60),
+            icon_blue: rgb(60, 100, 170),
+            icon_red: rgb(190, 60, 40),
+            icon_amber: rgb(214, 150, 40),
+        },
+    }
+}
+
+/// Colours for drawing icons with this palette.
+fn ink(pal: &Palette) -> Ink {
+    Ink { fg: pal.icon_fg, paper: pal.icon_paper, green: pal.icon_green, blue: pal.icon_blue, red: pal.icon_red, amber: pal.icon_amber }
 }
 
 fn apply_visuals(theme: Theme, ctx: &egui::Context, pal: &Palette) {
@@ -209,44 +316,8 @@ fn apply_visuals(theme: Theme, ctx: &egui::Context, pal: &Palette) {
 
 // ------------------------------------------------------------------ state
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RibbonTab {
-    Home,
-    Formulas,
-    Data,
-    Review,
-    View,
-}
-
 /// Sheet, workbook generation and the invalid cells found then.
 type InvalidCache = (String, u64, Vec<(u32, u32)>);
-
-/// Maps the rows the grid shows to sheet rows, skipping hidden ones.
-struct RowMap {
-    hidden: Vec<u32>,
-}
-
-impl RowMap {
-    /// Display position of a sheet row (a hidden row shares the next row's).
-    fn disp(&self, row: u32) -> u32 {
-        row - self.hidden.partition_point(|&h| h < row) as u32
-    }
-    /// Sheet row shown at display position `d`.
-    fn sheet(&self, d: u32) -> u32 {
-        let mut r = d;
-        loop {
-            let next = d + self.hidden.partition_point(|&h| h <= r) as u32;
-            if next == r {
-                return r.min(MAX_ROW);
-            }
-            r = next;
-        }
-    }
-    /// Is the row just above `row` hidden (draw a marker)?
-    fn gap_above(&self, row: u32) -> bool {
-        row > 0 && self.hidden.binary_search(&(row - 1)).is_ok()
-    }
-}
 
 /// How the current cell edit started; decides what arrow keys do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,7 +336,15 @@ enum Drag {
     Cells,
     Columns,
     Rows,
-    Resize { col: u32, start_width: f32, start_x: f32 },
+    /// Dragging a column's right border: its width at 100% when the drag
+    /// started, and where the pointer was.
+    ColSize { col: u32, start: f32, from: f32 },
+    /// Dragging a row's bottom border.
+    RowSize { row: u32, start: f32, from: f32 },
+    /// Dragging the fill handle at the selection's corner.
+    Fill { source: Bounds },
+    /// Moving a picture, or resizing it from its corner handle.
+    Picture { index: usize, from: Pos2, resize: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,6 +352,8 @@ enum FileMode {
     Open,
     SaveAs,
     ExportValues,
+    /// Put a picture on the sheet.
+    Picture,
 }
 
 impl FileMode {
@@ -281,7 +362,17 @@ impl FileMode {
             FileMode::Open => "Open",
             FileMode::SaveAs => "Save As",
             FileMode::ExportValues => "Export Values",
+            FileMode::Picture => "Insert Picture",
         }
+    }
+
+    /// Does it read a file (rather than write one)?
+    fn opens(self) -> bool {
+        matches!(self, FileMode::Open | FileMode::Picture)
+    }
+
+    fn filter(self) -> native_dialog::Filter {
+        if self == FileMode::Picture { PICTURES } else { SPREADSHEETS }
     }
 
     /// Added to a name typed without an extension.
@@ -339,7 +430,7 @@ impl FileDialog {
                 let name = e.file_name().to_string_lossy().into_owned();
                 // Follow links, so linked folders open like folders.
                 let is_dir = e.path().is_dir();
-                let usable = is_dir || has_spreadsheet_extension(Path::new(&name));
+                let usable = is_dir || has_extension(Path::new(&name), self.mode.filter().1);
                 (!name.starts_with('.') && usable).then_some((name, is_dir))
             })
             .collect();
@@ -351,8 +442,8 @@ impl FileDialog {
     }
 }
 
-fn has_spreadsheet_extension(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| OPEN_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| extensions.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 fn home_dir() -> PathBuf {
@@ -364,10 +455,14 @@ fn home_dir() -> PathBuf {
 }
 
 /// Something the user asked for that would throw away unsaved changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
     New,
     Open,
+    /// Open this file (from the recent list).
+    OpenPath(PathBuf),
+    /// A new workbook from `templates::TEMPLATES[i]`.
+    Template(usize),
     Quit,
 }
 
@@ -375,32 +470,6 @@ struct Rename {
     sheet: String,
     text: String,
     focus: bool,
-}
-
-/// Cached horizontal layout of the grid for one frame.
-struct ColLayout {
-    /// `starts[c]` is the left edge of column c, `starts[n]` the right edge of the last.
-    starts: Vec<f32>,
-}
-
-impl ColLayout {
-    fn n(&self) -> u32 {
-        (self.starts.len() - 1) as u32
-    }
-    fn total(&self) -> f32 {
-        *self.starts.last().unwrap_or(&0.0)
-    }
-    fn left(&self, c: u32) -> f32 {
-        self.starts[(c as usize).min(self.starts.len() - 1)]
-    }
-    fn right(&self, c: u32) -> f32 {
-        self.starts[(c as usize + 1).min(self.starts.len() - 1)]
-    }
-    /// Column at content x (clamped to the grid).
-    fn col_at(&self, x: f32) -> u32 {
-        let i = self.starts.partition_point(|&s| s <= x);
-        (i.saturating_sub(1) as u32).min(self.n().saturating_sub(1))
-    }
 }
 
 struct PotatoApp {
@@ -412,8 +481,6 @@ struct PotatoApp {
     ribbon_tab: RibbonTab,
     default_col_width: f32,
     row_height: f32,
-    /// Per-sheet custom column widths.
-    col_widths: HashMap<String, HashMap<u32, f32>>,
     edit_kind: EditKind,
     focus_inline: bool,
     focus_bar: bool,
@@ -437,6 +504,41 @@ struct PotatoApp {
     /// Invalid cells for the circles, with the sheet and generation they are for.
     invalid_cache: Option<InvalidCache>,
     review_dialog: Option<ReviewDialog>,
+    frame: titlebar::Frame,
+    /// The File view, when open.
+    backstage: Option<BackPage>,
+    book_stats: Option<BookStats>,
+    recent: Recent,
+    search: Search,
+    extra: Option<Extra>,
+    /// Grid zoom (1.0 = 100%).
+    zoom: f32,
+    show_formulas: bool,
+    show_headings: bool,
+    show_formula_bar: bool,
+    formula_bar_tall: bool,
+    ribbon_collapsed: bool,
+    /// A sheet waiting for "Delete this sheet?" to be answered.
+    confirm_delete: Option<String>,
+    /// Size of the grid's cell area last frame (for Zoom to Selection).
+    grid_size: Vec2,
+    /// Where a fill-handle drag would fill to.
+    fill_target: Option<Bounds>,
+    /// The selected picture (an index into the sheet's pictures).
+    picture_sel: Option<usize>,
+    /// A picture being moved or resized, as it would be.
+    picture_preview: Option<(usize, potatosheet::model::Picture)>,
+    /// The right-click menu is for the picture, not the cells.
+    picture_menu: bool,
+    /// Decoded pictures, by the address of their bytes (kept alive here).
+    textures: HashMap<usize, (std::rc::Rc<[u8]>, Option<TextureHandle>)>,
+    /// A column or row being resized, as it would be.
+    size_preview: Option<grid::Resize>,
+    /// Format Painter: the style to paint onto the next selection.
+    format_painter: Option<u32>,
+    /// The colours the Font Color and Fill Color buttons apply.
+    font_color_pick: [u8; 3],
+    fill_pick: [u8; 3],
 }
 
 fn inline_id() -> Id {
@@ -460,9 +562,8 @@ impl PotatoApp {
             settings_dialog: None,
             logo: None,
             ribbon_tab: RibbonTab::Home,
-            default_col_width: 96.0,
-            row_height: 24.0,
-            col_widths: HashMap::new(),
+            default_col_width: grid::DEFAULT_COL_WIDTH,
+            row_height: grid::DEFAULT_ROW_HEIGHT,
             edit_kind: EditKind::Edit,
             focus_inline: false,
             focus_bar: false,
@@ -485,6 +586,29 @@ impl PotatoApp {
             circle_invalid: false,
             invalid_cache: None,
             review_dialog: None,
+            frame: titlebar::Frame::pick(),
+            backstage: None,
+            book_stats: None,
+            recent: Recent::default(),
+            search: Search::default(),
+            extra: None,
+            zoom: 1.0,
+            show_formulas: false,
+            show_headings: true,
+            show_formula_bar: true,
+            formula_bar_tall: false,
+            ribbon_collapsed: false,
+            confirm_delete: None,
+            grid_size: Vec2::ZERO,
+            fill_target: None,
+            picture_sel: None,
+            picture_preview: None,
+            picture_menu: false,
+            textures: HashMap::new(),
+            size_preview: None,
+            format_painter: None,
+            font_color_pick: [255, 0, 0],
+            fill_pick: [255, 255, 0],
         }
     }
 
@@ -500,6 +624,8 @@ impl PotatoApp {
             || self.state.pending_entry.is_some()
             || self.state.protection_alert.is_some()
             || self.review_dialog.as_ref().is_some_and(ReviewDialog::is_modal)
+            || self.extra.as_ref().is_some_and(Extra::is_modal)
+            || self.confirm_delete.is_some()
     }
 
     fn open_review_dialog(&mut self, make: impl FnOnce(&AppState) -> ReviewDialog) {
@@ -550,30 +676,11 @@ impl PotatoApp {
     /// Font for cell text, from the display settings.
     fn grid_font(&self) -> FontId {
         let d = &self.state.settings.display;
+        let size = d.grid_font_size * self.zoom;
         match d.grid_font {
-            GridFont::Proportional => FontId::proportional(d.grid_font_size),
-            GridFont::Monospace => FontId::monospace(d.grid_font_size),
+            GridFont::Proportional => FontId::proportional(size),
+            GridFont::Monospace => FontId::monospace(size),
         }
-    }
-
-    /// Row height: the user's choice, but never too small for the cell text.
-    fn row_h(&self) -> f32 {
-        self.row_height.max((self.state.settings.display.grid_font_size * 1.45 + 5.0).round())
-    }
-
-    fn col_width(&self, col: u32) -> f32 {
-        self.col_widths
-            .get(&self.state.sheet_name)
-            .and_then(|m| m.get(&col))
-            .copied()
-            .unwrap_or(self.default_col_width)
-    }
-
-    fn set_col_width(&mut self, col: u32, width: f32) {
-        self.col_widths
-            .entry(self.state.sheet_name.clone())
-            .or_default()
-            .insert(col, width.max(MIN_COL_WIDTH));
     }
 
     // -------------------------------------------------------------- actions
@@ -630,9 +737,24 @@ impl PotatoApp {
         match action {
             Pending::New => {
                 self.state.new_workbook();
-                self.col_widths.clear();
+                self.picture_sel = None;
             }
             Pending::Open => self.open_file_dialog(FileMode::Open),
+            Pending::OpenPath(path) => self.use_chosen_file(FileMode::Open, path, None, ctx),
+            Pending::Template(i) => {
+                if let Some(t) = templates::TEMPLATES.get(i) {
+                    match t.apply(&mut self.state) {
+                        Ok(()) => {
+                            self.picture_sel = None;
+                            self.extra_rows = 0;
+                            self.extra_cols = 0;
+                            self.scroll_to_cursor = true;
+                            self.widen_to_fit(ctx);
+                        }
+                        Err(e) => self.state.status_message = e,
+                    }
+                }
+            }
             Pending::Quit => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -657,7 +779,7 @@ impl PotatoApp {
             .unwrap_or_else(home_dir);
         let stem = current.as_deref().and_then(Path::file_stem).map(|s| s.to_string_lossy().into_owned());
         let name = match (mode, stem) {
-            (FileMode::Open, _) => String::new(),
+            (FileMode::Open | FileMode::Picture, _) => String::new(),
             (FileMode::ExportValues, Some(stem)) => format!("{}-values.csv", stem),
             (FileMode::ExportValues, None) => "untitled-values.csv".to_string(),
             // A format that cannot keep the workbook is replaced by xlsx.
@@ -667,36 +789,58 @@ impl PotatoApp {
             (FileMode::SaveAs, Some(stem)) => format!("{}.xlsx", stem),
             (FileMode::SaveAs, None) => "untitled.xlsx".to_string(),
         };
-        let kind = if mode == FileMode::Open { native_dialog::Kind::Open } else { native_dialog::Kind::Save };
-        let picker = Picker::start(kind, mode.title(), &dir, &name);
+        self.start_picker(mode, then, dir, name);
+    }
+
+    fn start_picker(&mut self, mode: FileMode, then: Option<Pending>, dir: PathBuf, name: String) {
+        let kind = if mode.opens() { native_dialog::Kind::Open } else { native_dialog::Kind::Save };
+        let picker = Picker::start(kind, mode.title(), &dir, &name, mode.filter());
         self.picking = Some(Picking { picker, mode, then, dir, name });
+    }
+
+    /// Save As / Export with the name's extension chosen (File › Save As).
+    fn open_save_dialog_with(&mut self, mode: FileMode, ext: &str) {
+        let current = self.state.file_path.clone();
+        let dir = current
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|d| !d.as_os_str().is_empty() && d.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(home_dir);
+        let stem = current.as_deref().and_then(Path::file_stem).map_or("untitled".to_string(), |s| s.to_string_lossy().into_owned());
+        let name = if mode == FileMode::ExportValues { format!("{}-values.{}", stem, ext) } else { format!("{}.{}", stem, ext) };
+        self.start_picker(mode, None, dir, name);
     }
 
     /// Open or save `path`, chosen in a file window. A choice that does not
     /// work opens the built-in browser there, with the reason.
     fn use_chosen_file(&mut self, mode: FileMode, mut path: PathBuf, then: Option<Pending>, ctx: &egui::Context) {
-        if mode != FileMode::Open && path.extension().is_none() {
+        if !mode.opens() && path.extension().is_none() {
             path.set_extension(mode.default_extension());
         }
         let result = match mode {
             FileMode::Open => self.state.open_in_place(&path).map(|_| {
-                self.col_widths.clear();
                 self.extra_rows = 0;
                 self.extra_cols = 0;
+                self.picture_sel = None;
             }),
+            FileMode::Picture => self.insert_picture_file(&path),
             FileMode::SaveAs => self.state.save(Some(path.clone()), ExportMode::Raw).map(|_| ()),
             FileMode::ExportValues => self.state.save(Some(path.clone()), ExportMode::Evaluated).map(|_| ()),
         };
         match result {
             Ok(()) => {
                 self.file_dialog = None;
+                if matches!(mode, FileMode::Open | FileMode::SaveAs) {
+                    self.recent.add(&path);
+                }
                 if let Some(action) = then {
                     self.proceed(action, ctx);
                 }
             }
             Err(e) => {
                 let dir = path.parent().map(Path::to_path_buf).filter(|d| d.is_dir()).unwrap_or_else(home_dir);
-                let name = if mode == FileMode::Open {
+                let name = if mode.opens() {
                     String::new()
                 } else {
                     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
@@ -710,8 +854,11 @@ impl PotatoApp {
         self.state.commit_edit();
         if self.state.file_path.is_none() || !self.saveable_path() {
             self.open_file_dialog(FileMode::SaveAs);
-        } else if let Err(e) = self.state.save(None, ExportMode::Raw) {
-            self.state.status_message = e;
+        } else {
+            match self.state.save(None, ExportMode::Raw) {
+                Ok(path) => self.recent.add(&path),
+                Err(e) => self.state.status_message = e,
+            }
         }
     }
 
@@ -742,46 +889,115 @@ impl PotatoApp {
         ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
     }
 
-    fn autofit(&mut self, col: u32, painter: &egui::Painter) {
-        let mut width: f32 = 0.0;
-        let column = potatosheet::formula::ast::Bounds { c0: col, r0: 0, c1: col, r1: potatosheet::model::address::MAX_ROW };
-        for (c, r) in self.state.workbook.filled_cells(&self.state.sheet_name, column) {
-            let text = self.state.cell_display(c, r);
-            let galley = painter.layout_no_wrap(text, self.grid_font(), Color32::WHITE);
-            width = width.max(galley.size().x);
-        }
-        let header = painter.layout_no_wrap(col_label(col), FontId::proportional(12.5), Color32::WHITE);
-        self.set_col_width(col, (width.max(header.size().x) + 16.0).max(48.0));
-    }
-
     // ------------------------------------------------------------- keyboard
 
     /// Keys that work everywhere (unless a dialog is open).
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
-        let (save_as, save, open, new, settings) = ctx.input_mut(|i| {
-            (
-                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S),
-                i.consume_key(Modifiers::COMMAND, Key::S),
-                i.consume_key(Modifiers::COMMAND, Key::O),
-                i.consume_key(Modifiers::COMMAND, Key::N),
-                i.consume_key(Modifiers::COMMAND, Key::Comma),
-            )
+        let ctrl = Modifiers::CTRL;
+        let cmd = Modifiers::COMMAND;
+        let shift = Modifiers::SHIFT;
+        let mut run: Vec<Cmd> = Vec::new();
+        let mut search = false;
+        ctx.input_mut(|i| {
+            let bindings: [(Modifiers, Key, Cmd); 17] = [
+                (cmd | shift, Key::S, Cmd::SaveAs),
+                (cmd, Key::S, Cmd::Save),
+                (cmd, Key::O, Cmd::Open),
+                (cmd, Key::N, Cmd::New),
+                (cmd, Key::Comma, Cmd::Options),
+                (Modifiers::NONE, Key::F1, Cmd::Shortcuts),
+                (ctrl, Key::F1, Cmd::ToggleRibbon),
+                (cmd, Key::F, Cmd::Find),
+                (ctrl, Key::H, Cmd::Replace),
+                (cmd, Key::G, Cmd::GoTo),
+                (Modifiers::NONE, Key::F5, Cmd::GoTo),
+                (shift, Key::F3, Cmd::InsertFunction),
+                (cmd, Key::F3, Cmd::NameManager),
+                (shift, Key::F11, Cmd::InsertSheet),
+                (ctrl, Key::Backtick, Cmd::ShowFormulas),
+                (cmd, Key::T, Cmd::CreateTable),
+                (cmd | shift, Key::L, Cmd::Filter),
+            ];
+            for (mods, key, c) in bindings {
+                if take_key(i, mods, key) {
+                    run.push(c);
+                }
+            }
+            if take_key(i, Modifiers::ALT, Key::Q) {
+                search = true;
+                // Option+Q also types a character on macOS.
+                i.events.retain(|e| !matches!(e, Event::Text(_)));
+            }
         });
-        if settings {
-            self.open_settings();
+        if search {
+            self.search.focus = true;
+        }
+        for c in run {
+            if self.backstage.is_some() && !matches!(c, Cmd::Save | Cmd::SaveAs | Cmd::Open | Cmd::New | Cmd::Options) {
+                continue;
+            }
+            self.run(c, ctx);
+        }
+    }
+
+    /// Grid-only keys from Excel: fill, Flash Fill and AutoSum.
+    fn handle_grid_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.state.editing || ctx.egui_wants_keyboard_input() {
             return;
         }
-        if save_as {
-            self.state.commit_edit();
-            self.open_file_dialog(FileMode::SaveAs);
-        } else if save {
-            self.save();
+        let mut run: Vec<Cmd> = Vec::new();
+        let picture = self.picture_sel.is_some();
+        let painting = self.format_painter.is_some();
+        let ((c0, r0), (c1, r1)) = self.state.selection();
+        let whole_cols = r0 == 0 && r1 == MAX_ROW && !(c0 == 0 && c1 == MAX_COL);
+        let (insert, delete) = if whole_cols { (Cmd::InsertCols, Cmd::DeleteCols) } else { (Cmd::InsertRows, Cmd::DeleteRows) };
+        let mut cancel_painter = false;
+        ctx.input_mut(|i| {
+            // A selected picture takes Delete and Esc before the cells do.
+            if picture {
+                if take_key(i, Modifiers::NONE, Key::Delete) || take_key(i, Modifiers::NONE, Key::Backspace) {
+                    run.push(Cmd::DeletePicture);
+                }
+                if take_key(i, Modifiers::NONE, Key::Escape) {
+                    self.picture_sel = None;
+                }
+            }
+            if painting && take_key(i, Modifiers::NONE, Key::Escape) {
+                cancel_painter = true;
+            }
+            let cs = Modifiers::COMMAND | Modifiers::SHIFT;
+            for (mods, key, c) in [
+                (Modifiers::COMMAND, Key::D, Cmd::FillDown),
+                (Modifiers::COMMAND, Key::R, Cmd::FillRight),
+                (Modifiers::COMMAND, Key::E, Cmd::FlashFill),
+                (Modifiers::COMMAND, Key::B, Cmd::Bold),
+                (Modifiers::COMMAND, Key::I, Cmd::Italic),
+                (Modifiers::COMMAND, Key::U, Cmd::Underline),
+                (Modifiers::COMMAND, Key::Num5, Cmd::Strike),
+                (Modifiers::COMMAND, Key::Num1, Cmd::FormatCells),
+                (cs, Key::Num4, Cmd::Currency),
+                (cs, Key::Num5, Cmd::Percent),
+                (cs, Key::Num1, Cmd::Comma),
+                (cs, Key::Equals, insert),
+                (cs, Key::Plus, insert),
+                (Modifiers::COMMAND, Key::Minus, delete),
+            ] {
+                if take_key(i, mods, key) {
+                    run.push(c);
+                }
+            }
+            if take_key(i, Modifiers::ALT, Key::Equals) {
+                run.push(Cmd::AutoSum);
+                // Option+= also types a character on macOS.
+                i.events.retain(|e| !matches!(e, Event::Text(_)));
+            }
+        });
+        if cancel_painter {
+            self.format_painter = None;
+            self.state.status_message.clear();
         }
-        if open {
-            self.request(Pending::Open, ctx);
-        }
-        if new {
-            self.request(Pending::New, ctx);
+        for c in run {
+            self.run(c, ctx);
         }
     }
 
@@ -912,7 +1128,7 @@ impl PotatoApp {
                 }
             }
             for (mods, key, (dc, dr)) in steps {
-                if i.consume_key(mods, key) {
+                if take_key(i, mods, key) {
                     acts.push(Act::Move(dc, dr));
                 }
             }
@@ -931,7 +1147,7 @@ impl PotatoApp {
                 (Modifiers::COMMAND, Key::A, |_| Act::SelectAll),
             ];
             for (mods, key, make) in keys {
-                if i.consume_key(mods, key) {
+                if take_key(i, mods, key) {
                     acts.push(make(page));
                 }
             }
@@ -973,457 +1189,45 @@ impl PotatoApp {
 
     // ------------------------------------------------------------- chrome
 
-    fn render_logo(&mut self, ui: &mut egui::Ui) {
+    fn load_logo(&mut self, ctx: &egui::Context) {
         if self.logo.is_none()
-            && let Ok(icon) = eframe::icon_data::from_png_bytes(LOGO_PNG_BYTES) {
-                let image = ColorImage::from_rgba_unmultiplied(
-                    [icon.width as usize, icon.height as usize],
-                    &icon.rgba,
-                );
-                self.logo = Some(ui.ctx().load_texture("potatosheet_logo", image, TextureOptions::LINEAR));
-            }
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-        ui.painter().rect_filled(rect, CornerRadius::same(6), Color32::from_rgb(252, 249, 242));
-        if let Some(tex) = &self.logo {
-            ui.painter().image(
-                tex.id(),
-                rect.shrink(1.0),
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        }
-    }
-
-    fn render_title_bar(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        egui::Frame::new()
-            .fill(pal.chrome_bg)
-            .inner_margin(egui::Margin::symmetric(12, 6))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    self.render_logo(ui);
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("PotatoSheet").strong().size(15.0).color(pal.chrome_text));
-                    ui.label(RichText::new("·").color(pal.chrome_subtle));
-                    ui.label(RichText::new(self.state.file_label()).size(13.0).color(pal.chrome_subtle));
-                    if self.state.dirty {
-                        ui.label(RichText::new("●").size(10.0).color(pal.accent))
-                            .on_hover_text("Unsaved changes");
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let btn = egui::Button::new(RichText::new("⚙ Settings").size(12.0).color(pal.chrome_text))
-                            .fill(pal.chrome_bg)
-                            .stroke(Stroke::new(1.0, pal.chrome_subtle.gamma_multiply(0.5)));
-                        if ui.add(btn).on_hover_text("Settings (Ctrl+,)").clicked() {
-                            self.open_settings();
-                        }
-                    });
-                });
-            });
-    }
-
-    fn render_ribbon(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        let ctx = ui.ctx().clone();
-        egui::Frame::new()
-            .fill(pal.toolbar_bg)
-            .inner_margin(egui::Margin { left: 12, right: 12, top: 4, bottom: 0 })
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 18.0;
-                    for (tab, label) in [
-                        (RibbonTab::Home, "Home"),
-                        (RibbonTab::Formulas, "Formulas"),
-                        (RibbonTab::Data, "Data"),
-                        (RibbonTab::Review, "Review"),
-                        (RibbonTab::View, "View"),
-                    ] {
-                        let active = self.ribbon_tab == tab;
-                        let mut text = RichText::new(label).size(13.0).color(if active {
-                            pal.header_active_text
-                        } else {
-                            pal.header_text
-                        });
-                        if active {
-                            text = text.strong();
-                        }
-                        let resp = ui.add(egui::Button::new(text).frame(false));
-                        if active {
-                            let bar = Rect::from_min_max(
-                                Pos2::new(resp.rect.left(), resp.rect.bottom() + 1.0),
-                                Pos2::new(resp.rect.right(), resp.rect.bottom() + 3.0),
-                            );
-                            ui.painter().rect_filled(bar, 1.0, pal.accent);
-                        }
-                        if resp.clicked() {
-                            self.ribbon_tab = tab;
-                        }
-                    }
-                });
-            });
-
-        egui::Frame::new()
-            .fill(pal.toolbar_bg)
-            .stroke(Stroke::new(1.0, pal.border))
-            .inner_margin(egui::Margin::symmetric(12, 6))
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    match self.ribbon_tab {
-                        RibbonTab::Home => self.ribbon_home(ui, &ctx),
-                        RibbonTab::Formulas => self.ribbon_formulas(ui, pal),
-                        RibbonTab::Data => self.ribbon_data(ui),
-                        RibbonTab::Review => self.ribbon_review(ui),
-                        RibbonTab::View => self.ribbon_view(ui, pal),
-                    }
-                });
-            });
-    }
-
-    fn ribbon_home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if ui.button("New").on_hover_text("New workbook (Ctrl+N)").clicked() {
-            self.request(Pending::New, ctx);
-        }
-        if ui.button("Open…").on_hover_text("Open CSV or Excel file (Ctrl+O)").clicked() {
-            self.request(Pending::Open, ctx);
-        }
-        if ui.button("Save").on_hover_text("Save (Ctrl+S)").clicked() {
-            self.save();
-        }
-        if ui.button("Save As…").on_hover_text("Ctrl+Shift+S").clicked() {
-            self.state.commit_edit();
-            self.open_file_dialog(FileMode::SaveAs);
-        }
-        if ui.button("Export values…").on_hover_text("Save results instead of formulas").clicked() {
-            self.state.commit_edit();
-            self.open_file_dialog(FileMode::ExportValues);
-        }
-        ui.separator();
-        if ui.add_enabled(self.state.can_undo(), egui::Button::new("Undo")).on_hover_text("Ctrl+Z").clicked() {
-            self.state.undo();
-        }
-        if ui.add_enabled(self.state.can_redo(), egui::Button::new("Redo")).on_hover_text("Ctrl+Y").clicked() {
-            self.state.redo();
-        }
-        ui.separator();
-        if ui.button("Cut").on_hover_text("Ctrl+X").clicked() {
-            self.cut(ctx);
-        }
-        if ui.button("Copy").on_hover_text("Ctrl+C").clicked() {
-            self.copy(ctx);
-        }
-        if ui.button("Paste").on_hover_text("Ctrl+V").clicked() {
-            self.paste(ctx);
-        }
-        if ui.button("Clear").on_hover_text("Delete").clicked() {
-            self.state.clear_selection();
-        }
-        ui.separator();
-        if ui.button("Σ AutoSum").on_hover_text("Sum the selection, or the numbers above").clicked() {
-            self.insert_function("SUM");
-        }
-    }
-
-    fn ribbon_formulas(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        ui.label(RichText::new("On selection:").color(pal.header_text));
-        for name in ["SUM", "AVERAGE", "COUNT", "MIN", "MAX"] {
-            if ui
-                .button(name)
-                .on_hover_text(format!("={}(…) over the selection, or the numbers above", name))
-                .clicked()
-            {
-                self.insert_function(name);
-            }
-        }
-        ui.separator();
-        ui.label(RichText::new("Insert:").color(pal.header_text));
-        let r = self.state.selection_ref();
-        let templates = [
-            ("IF", format!("=IF({}>0, \"Yes\", \"No\")", r)),
-            ("ROUND", format!("=ROUND({}, 2)", r)),
-            ("ABS", format!("=ABS({})", r)),
-            ("LEN", format!("=LEN({})", r)),
-            ("UPPER", format!("=UPPER({})", r)),
-            ("CONCATENATE", format!("=CONCATENATE({}, \" \", )", r)),
-        ];
-        for (label, tmpl) in templates {
-            if ui.button(label).on_hover_text(&tmpl).clicked() {
-                self.insert_template(&tmpl);
-            }
-        }
-    }
-
-    fn ribbon_data(&mut self, ui: &mut egui::Ui) {
-        if ui.button("↑ A→Z").on_hover_text("Sort by the active column, smallest first").clicked() {
-            self.run_data(|s| s.sort_by_cursor_column(false));
-        }
-        if ui.button("↓ Z→A").on_hover_text("Sort by the active column, largest first").clicked() {
-            self.run_data(|s| s.sort_by_cursor_column(true));
-        }
-        if ui.button("Sort…").on_hover_text("Sort by several columns").clicked() {
-            self.open_data_dialog(|s| DataDialog::Sort(SortDialog::new(s)));
-        }
-        ui.separator();
-        let filtered = self.state.filter().is_some();
-        if ui.selectable_label(filtered, "Filter").on_hover_text("Filter buttons on the header row").clicked() {
-            self.run_data(|s| s.toggle_filter());
-        }
-        if ui.add_enabled(filtered, egui::Button::new("Clear")).on_hover_text("Show all rows again").clicked() {
-            self.run_data(|s| {
-                s.clear_filters();
-                Ok(())
-            });
-        }
-        if ui.add_enabled(filtered, egui::Button::new("Reapply")).on_hover_text("Filter again after the data changed").clicked() {
-            self.run_data(|s| {
-                s.reapply_filter();
-                Ok(())
-            });
-        }
-        ui.separator();
-        if ui.button("Remove Duplicates…").clicked() {
-            self.open_data_dialog(|s| DataDialog::Dedupe(DedupeDialog::new(s)));
-        }
-        if ui.button("Text to Columns…").clicked() {
-            self.open_data_dialog(|_| DataDialog::Split(SplitDialog::new()));
-        }
-        if ui.button("Flash Fill").on_hover_text("Fill the active column from the examples typed in it").clicked() {
-            self.run_data(|s| s.flash_fill());
-        }
-        ui.separator();
-        ui.menu_button("Validation", |ui| {
-            if ui.button("Data Validation…").clicked() {
-                self.open_data_dialog(|s| DataDialog::Validation(ValidationDialog::new(s)));
-                ui.close();
-            }
-            if ui.checkbox(&mut self.circle_invalid, "Circle invalid data").clicked() {
-                self.invalid_cache = None;
-                ui.close();
-            }
-            if ui.button("Go to next invalid cell").clicked() {
-                let cells = self.state.invalid_cells();
-                let here = self.state.cursor();
-                let next = cells.iter().find(|&&(c, r)| (r, c) > (here.1, here.0)).or(cells.first()).copied();
-                match next {
-                    Some((c, r)) => {
-                        self.state.select_cell(c, r);
-                        self.scroll_to_cursor = true;
-                    }
-                    None => self.state.status_message = "No invalid data".into(),
-                }
-                ui.close();
-            }
-        });
-        ui.menu_button("Conditional Formatting", |ui| {
-            for (kind, label) in [
-                ("value", "Highlight cells: value is…"),
-                ("text", "Highlight cells: text that…"),
-                ("duplicates", "Highlight duplicates…"),
-                ("top", "Top / bottom rules…"),
-                ("average", "Above / below average…"),
-                ("blanks", "Blanks…"),
-                ("errors", "Errors…"),
-                ("formula", "Use a formula…"),
-                ("bar", "Data bars…"),
-                ("scale", "Colour scales…"),
-            ] {
-                if ui.button(label).clicked() {
-                    self.open_data_dialog(|_| DataDialog::Format(FormatDialog::with_kind(kind)));
-                    ui.close();
-                }
-            }
-            ui.separator();
-            if ui.button("Manage rules…").clicked() {
-                self.open_data_dialog(|_| DataDialog::Format(FormatDialog::new(true)));
-                ui.close();
-            }
-            if ui.button("Clear rules from selection").clicked() {
-                self.run_data(|s| {
-                    s.clear_cond_formats();
-                    Ok(())
-                });
-                ui.close();
-            }
-        });
-        ui.separator();
-        if ui.button("Goal Seek…").clicked() {
-            self.open_data_dialog(|s| DataDialog::Goal(GoalDialog::new(s)));
-        }
-        if ui.button("PivotTable…").clicked() {
-            self.open_data_dialog(|s| DataDialog::Pivot(PivotDialog::new(s)));
-        }
-        if !self.state.pivots.is_empty() && ui.button("Refresh pivots").clicked() {
-            self.run_data(|s| s.refresh_pivots().map(|n| s.status_message = format!("Refreshed {} pivot table(s)", n)));
-        }
-    }
-
-    fn ribbon_review(&mut self, ui: &mut egui::Ui) {
-        let (c, r) = self.state.cursor();
-        let has_note = self.state.has_note(c, r);
-        if ui.button(if has_note { "Edit Note" } else { "New Note" }).on_hover_text("A note on the active cell (Shift+F2)").clicked() {
-            self.open_review_dialog(|s| ReviewDialog::Note(NoteDialog::new(s)));
-        }
-        if ui.add_enabled(has_note, egui::Button::new("Delete Note")).clicked() {
-            self.run_data(|s| s.set_note(c, r, ""));
-        }
-        if ui.button("Next Note").on_hover_text("Go to the next note on this sheet").clicked() {
-            self.run_data(|s| s.next_note(false));
-        }
-        ui.separator();
-        if ui.button("Trace Precedents").on_hover_text("Arrows from the cells this formula reads (again: one level further)").clicked() {
-            self.run_data(|s| s.trace_precedents());
-        }
-        if ui.button("Trace Dependents").on_hover_text("Arrows to the formulas that read this cell (again: one level further)").clicked() {
-            self.run_data(|s| s.trace_dependents());
-        }
-        if ui.add_enabled(self.state.trace.is_some(), egui::Button::new("Remove Arrows")).clicked() {
-            self.state.clear_trace();
-        }
-        if ui.button("Error Origin").on_hover_text("Find the cell an error starts in, and go there").clicked() {
-            self.run_data(|s| s.explain_error(true));
-        }
-        if ui.button("Evaluate Formula").on_hover_text("Work through the active cell's formula one step at a time").clicked() {
-            if !self.state.commit_edit() {
-                return;
-            }
-            match self.state.start_evaluation() {
-                Ok(()) => self.review_dialog = Some(ReviewDialog::Evaluate),
-                Err(e) => self.state.status_message = e,
-            }
-        }
-        if ui.button("Circular References").on_hover_text("Go to the next cell on a circular reference").clicked() {
-            self.run_data(|s| s.next_circular());
-        }
-        ui.separator();
-        ui.menu_button("Protect", |ui| {
-            let sheet_protected = self.state.sheet_protection().is_some();
-            if !sheet_protected && ui.button("Protect Sheet…").clicked() {
-                self.open_review_dialog(|_| ReviewDialog::Protect(ProtectDialog::new()));
-                ui.close();
-            }
-            if sheet_protected && ui.button("Unprotect Sheet…").clicked() {
-                if self.state.sheet_needs_password() {
-                    self.open_review_dialog(|_| ReviewDialog::Password(PasswordDialog::new(PasswordAction::UnprotectSheet)));
-                } else {
-                    self.run_data(|s| s.unprotect_sheet(""));
-                }
-                ui.close();
-            }
-            if !self.state.workbook_protected() && ui.button("Protect Workbook…").clicked() {
-                self.open_review_dialog(|_| ReviewDialog::Password(PasswordDialog::new(PasswordAction::ProtectBook)));
-                ui.close();
-            }
-            if self.state.workbook_protected() && ui.button("Unprotect Workbook…").clicked() {
-                if self.state.workbook_needs_password() {
-                    self.open_review_dialog(|_| ReviewDialog::Password(PasswordDialog::new(PasswordAction::UnprotectBook)));
-                } else {
-                    self.run_data(|s| s.unprotect_workbook(""));
-                }
-                ui.close();
-            }
-            ui.separator();
-            if ui.button("Unlock Cells").on_hover_text("The selection stays editable when the sheet is protected").clicked() {
-                self.run_data(|s| s.set_locked(false));
-                ui.close();
-            }
-            if ui.button("Lock Cells").clicked() {
-                self.run_data(|s| s.set_locked(true));
-                ui.close();
-            }
-            if ui.button("Hide Formulas").on_hover_text("The selection's formulas are not shown while the sheet is protected").clicked() {
-                self.run_data(|s| s.set_formulas_hidden(true));
-                ui.close();
-            }
-            if ui.button("Show Formulas").clicked() {
-                self.run_data(|s| s.set_formulas_hidden(false));
-                ui.close();
-            }
-        });
-        ui.separator();
-        if ui.button("Snapshots…").on_hover_text("Take, compare with and restore copies of the workbook").clicked() {
-            self.open_review_dialog(|_| ReviewDialog::Snapshots(SnapshotDialog::new()));
-        }
-        if ui.button("Compare with last").on_hover_text("Show every change since the newest snapshot").clicked() {
-            self.run_data(|s| s.compare_with_snapshot(""));
-        }
-        if self.state.diff_view.is_some() {
-            if ui.button("◀").on_hover_text("Previous change").clicked() {
-                self.run_data(|s| s.diff_step(-1));
-            }
-            if ui.button("▶").on_hover_text("Next change").clicked() {
-                self.run_data(|s| s.diff_step(1));
-            }
-            if ui.button("Report").on_hover_text("List every change on a new sheet").clicked() {
-                self.run_data(|s| s.diff_report());
-            }
-            if ui.button("Close").on_hover_text("Stop showing the comparison").clicked() {
-                self.state.close_diff();
-            }
-        }
-    }
-
-    fn ribbon_view(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        let mut gridlines = self.state.settings.display.show_gridlines;
-        if ui.checkbox(&mut gridlines, "Gridlines").changed() {
-            self.update_settings(|s| s.display.show_gridlines = gridlines);
-        }
-        ui.separator();
-        ui.label(RichText::new("Theme:").color(pal.header_text));
-        for theme in Theme::ALL {
-            let label = theme.label().split(" (").next().unwrap_or("");
-            if ui.selectable_label(self.state.settings.display.theme == theme, label).clicked() {
-                self.update_settings(|s| s.display.theme = theme);
-            }
-        }
-        ui.separator();
-        ui.label(RichText::new("Row height").color(pal.header_text));
-        ui.add(egui::Slider::new(&mut self.row_height, 18.0..=48.0).show_value(false));
-        ui.label(RichText::new("Column width").color(pal.header_text));
-        ui.add(egui::Slider::new(&mut self.default_col_width, 48.0..=240.0).show_value(false));
-        ui.separator();
-        let col = self.state.cursor_col;
-        if ui
-            .button(format!("Fit column {}", col_label(col)))
-            .on_hover_text("Or double-click the column's right border")
-            .clicked()
+            && let Ok(icon) = eframe::icon_data::from_png_bytes(LOGO_PNG_BYTES)
         {
-            let painter = ui.painter().clone();
-            self.autofit(col, &painter);
-        }
-        if ui.button("Reset widths").clicked() {
-            self.col_widths.remove(&self.state.sheet_name);
-        }
-        ui.separator();
-        if ui.button("⚙ Settings…").on_hover_text("Ctrl+,").clicked() {
-            self.open_settings();
+            let image = ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
+            self.logo = Some(ctx.load_texture("potatosheet_logo", image, TextureOptions::LINEAR));
         }
     }
 
     fn render_formula_bar(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let ctx = ui.ctx().clone();
         egui::Frame::new()
-            .fill(pal.cell_bg)
-            .stroke(Stroke::new(1.0, pal.border))
-            .inner_margin(egui::Margin::symmetric(8, 4))
+            .fill(pal.chrome_bg)
+            .inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 6 })
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    // Name box: shows the selection, type a reference to jump.
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let row_h = 26.0;
+                    // ---- name box: shows the selection; type a reference to jump.
+                    let (nb_rect, _) = ui.allocate_exact_size(Vec2::new(124.0, row_h), Sense::hover());
+                    ui.painter().rect_filled(nb_rect, CornerRadius::same(4), pal.cell_bg);
+                    ui.painter().rect_stroke(nb_rect, CornerRadius::same(4), Stroke::new(1.0, pal.border), StrokeKind::Inside);
                     let focused = ui.ctx().memory(|m| m.has_focus(name_box_id()));
                     if !focused {
                         self.name_box = self.state.selection_ref();
                     }
-                    let nb = ui.add(
+                    let text_rect = Rect::from_min_max(nb_rect.min + Vec2::new(6.0, 3.0), Pos2::new(nb_rect.right() - 22.0, nb_rect.bottom() - 3.0));
+                    // A child UI, so the row's layout carries on after the whole box.
+                    let mut nb_ui = ui.new_child(UiBuilder::new().max_rect(text_rect));
+                    let nb = nb_ui.add_sized(
+                        text_rect.size(),
                         egui::TextEdit::singleline(&mut self.name_box)
                             .id(name_box_id())
-                            .desired_width(90.0)
-                            .font(egui::TextStyle::Monospace)
-                            .align(Align2::CENTER_CENTER),
+                            .frame(egui::Frame::NONE)
+                            .font(FontId::proportional(13.0))
+                            .align(Align2::LEFT_CENTER),
                     );
-                    let nb = nb.on_hover_text(
-                        "Type a cell (B12), a range (A1:C5) or a name, then Enter. A new name names the selection",
-                    );
+                    let nb = nb.on_hover_text("Name Box: type a cell (B12), a range (A1:C5) or a name, then Enter. A new name names the selection");
                     if nb.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         let target = self.name_box.clone();
                         match self.state.name_box_submit(&target) {
@@ -1431,41 +1235,114 @@ impl PotatoApp {
                             Err(e) => self.state.status_message = e,
                         }
                     }
+                    let drop = Rect::from_min_max(Pos2::new(nb_rect.right() - 20.0, nb_rect.top() + 1.0), nb_rect.max - Vec2::new(1.0, 1.0));
+                    let drop_resp = ui.interact(drop, Id::unique("name_box_drop"), Sense::click());
+                    if drop_resp.hovered() {
+                        ui.painter().rect_filled(drop, CornerRadius::same(3), pal.button_hover);
+                    }
+                    icons::paint(ui.painter(), Rect::from_center_size(drop.center(), Vec2::splat(10.0)), Icon::ChevronDown, ink(pal));
+                    let drop_resp = drop_resp.on_hover_text("Defined names and tables");
+                    egui::Popup::menu(&drop_resp).show(|ui| {
+                        let names = self.state.workbook.names();
+                        let tables = self.state.workbook.tables();
+                        if names.is_empty() && tables.is_empty() {
+                            ribbon::menu_row(ui, pal, Icon::Blank, "No names or tables yet", "", false, None);
+                        }
+                        for n in names {
+                            if ribbon::menu_row(ui, pal, Icon::Names, &n.name, "", true, None).on_hover_text(format!("={}", n.refers_to)).clicked() {
+                                ui.close();
+                                if self.state.commit_edit() && self.state.goto(&n.name).is_ok() {
+                                    self.scroll_to_cursor = true;
+                                }
+                            }
+                        }
+                        for t in tables {
+                            if ribbon::menu_row(ui, pal, Icon::Table, &t.name, "", true, None).clicked() {
+                                ui.close();
+                                if self.state.commit_edit() && self.state.goto(&t.name).is_ok() {
+                                    self.scroll_to_cursor = true;
+                                }
+                            }
+                        }
+                    });
 
+                    // ---- three dots, then cancel / enter / insert function
+                    let (dots, _) = ui.allocate_exact_size(Vec2::new(10.0, row_h), Sense::hover());
+                    for k in -1..=1 {
+                        ui.painter().circle_filled(dots.center() + Vec2::new(0.0, k as f32 * 4.0), 1.1, pal.chrome_subtle);
+                    }
                     let editing = self.state.editing;
-                    if ui
-                        .add_enabled(editing, egui::Button::new(RichText::new("✕").color(pal.error_text)).frame(false))
-                        .on_hover_text("Cancel (Esc)")
-                        .clicked()
-                    {
+                    let small = |ui: &mut egui::Ui, icon: Icon, enabled: bool, tip: &str| -> bool {
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, row_h), if enabled { Sense::click() } else { Sense::hover() });
+                        if enabled && resp.hovered() {
+                            ui.painter().rect_filled(rect, CornerRadius::same(4), pal.button_hover);
+                        }
+                        let k = if enabled { ink(pal) } else { ink(pal).faded(0.35) };
+                        icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(14.0)), icon, k);
+                        resp.on_hover_text(tip).clicked()
+                    };
+                    if small(ui, Icon::Cross, editing, "Cancel (Esc)") {
                         self.state.cancel_edit();
+                        self.end_edit_focus(&ctx);
                     }
-                    if ui
-                        .add_enabled(editing, egui::Button::new(RichText::new("✓").color(pal.accent_strong)).frame(false))
-                        .on_hover_text("Enter")
-                        .clicked()
-                    {
+                    if small(ui, Icon::Check, editing, "Enter") {
                         self.state.commit_edit();
+                        self.end_edit_focus(&ctx);
                     }
-                    ui.label(RichText::new("fx").italics().strong().size(14.0).color(pal.header_text));
-                    ui.separator();
+                    let fx = format!("Insert Function ({})", keys_text("Shift+F3"));
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, row_h), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rect, CornerRadius::same(4), pal.button_hover);
+                    }
+                    let fx_font = egui::FontId::new(15.0, egui::FontFamily::Proportional);
+                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, "fx", fx_font.clone(), pal.chrome_text);
+                    ui.painter().text(rect.center() + Vec2::new(0.4, 0.0), Align2::CENTER_CENTER, "fx", fx_font, pal.chrome_text);
+                    if resp.on_hover_text(fx).clicked() {
+                        self.run(Cmd::InsertFunction, &ctx);
+                    }
+
+                    // ---- the formula box
+                    let tall = self.formula_bar_tall;
+                    let h = if tall { 84.0 } else { row_h };
+                    let (box_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::hover());
+                    ui.painter().rect_filled(box_rect, CornerRadius::same(4), pal.cell_bg);
+                    let bar_focused = ui.ctx().memory(|m| m.has_focus(bar_id()));
+                    let stroke = if bar_focused { Stroke::new(1.5, pal.accent) } else { Stroke::new(1.0, pal.border) };
+                    ui.painter().rect_stroke(box_rect, CornerRadius::same(4), stroke, StrokeKind::Inside);
+                    let expand = Rect::from_min_size(Pos2::new(box_rect.right() - 24.0, box_rect.top() + 1.0), Vec2::new(23.0, row_h - 2.0));
+                    let expand_resp = ui.interact(expand, Id::unique("formula_bar_expand"), Sense::click());
+                    if expand_resp.hovered() {
+                        ui.painter().rect_filled(expand, CornerRadius::same(3), pal.button_hover);
+                    }
+                    icons::paint(ui.painter(), Rect::from_center_size(expand.center(), Vec2::splat(11.0)), if tall { Icon::Collapse } else { Icon::ChevronDown }, ink(pal));
+                    if expand_resp.on_hover_text(if tall { "Collapse the formula bar" } else { "Expand the formula bar" }).clicked() {
+                        self.formula_bar_tall = !tall;
+                    }
 
                     if !self.state.editing {
                         let (c, r) = self.state.cursor();
                         self.state.edit_buffer = self.state.raw_cell_text(c, r);
                     }
-                    let mut layouter = bidi_layouter(egui::TextStyle::Monospace.resolve(ui.style()));
+                    let font = FontId::monospace(13.0);
+                    let mut layouter = bidi_layouter(font.clone());
                     let rtl = bidi::has_rtl(&self.state.edit_buffer);
-                    let mut edit = egui::TextEdit::singleline(&mut self.state.edit_buffer)
+                    let text_rect = Rect::from_min_max(box_rect.min + Vec2::new(8.0, 4.0), Pos2::new(expand.left() - 4.0, box_rect.bottom() - 4.0));
+                    let edit = if tall {
+                        egui::TextEdit::multiline(&mut self.state.edit_buffer).desired_rows(4)
+                    } else {
+                        egui::TextEdit::singleline(&mut self.state.edit_buffer)
+                    };
+                    let mut edit = edit
                         .id(bar_id())
-                        .desired_width(ui.available_width())
+                        .desired_width(text_rect.width())
                         .frame(egui::Frame::NONE)
-                        .font(egui::TextStyle::Monospace)
+                        .font(font)
                         .hint_text("Type a value, or = to start a formula, e.g. =SUM(A1:A9)");
-                    if rtl {
+                    if rtl && !tall {
                         edit = edit.layouter(&mut layouter);
                     }
-                    let mut out = edit.show(ui);
+                    let mut child = ui.new_child(UiBuilder::new().max_rect(text_rect));
+                    let mut out = edit.show(&mut child);
                     if self.focus_bar {
                         out.response.request_focus();
                         self.focus_bar = false;
@@ -1477,1011 +1354,348 @@ impl PotatoApp {
                         self.caret_to_end = false;
                     }
                     if out.response.has_focus() && !self.state.editing {
-                        self.state.editing = true;
-                        self.edit_kind = EditKind::Bar;
+                        // Editing in the bar starts an edit of the active cell.
+                        let text = self.state.edit_buffer.clone();
+                        self.state.start_edit_with(&text);
+                        if self.state.editing {
+                            self.edit_kind = EditKind::Bar;
+                        } else {
+                            ui.ctx().memory_mut(|m| m.surrender_focus(bar_id()));
+                        }
                     }
                 });
             });
-    }
-
-    // --------------------------------------------------------------- grid
-
-    fn col_layout(&mut self) -> ColLayout {
-        let used = self.state.used_extent().unwrap_or((0, 0));
-        let mut far = used.0.max(self.state.cursor_col);
-        if self.state.sel_end.0 < MAX_COL {
-            far = far.max(self.state.sel_end.0);
-        }
-        let n = (far + 1 + 26 + self.extra_cols).clamp(40, MAX_COL + 1);
-        let widths = self.col_widths.get(&self.state.sheet_name);
-        let mut starts = Vec::with_capacity(n as usize + 1);
-        let mut x = 0.0;
-        starts.push(x);
-        for c in 0..n {
-            x += widths.and_then(|m| m.get(&c)).copied().unwrap_or(self.default_col_width);
-            starts.push(x);
-        }
-        ColLayout { starts }
-    }
-
-    fn row_count(&self) -> u32 {
-        let used = self.state.used_extent().unwrap_or((0, 0));
-        let mut far = used.1.max(self.state.cursor_row);
-        if self.state.sel_end.1 < MAX_ROW {
-            far = far.max(self.state.sel_end.1);
-        }
-        (far + 1 + 100 + self.extra_rows).clamp(200, MAX_ROW + 1)
-    }
-
-    fn render_grid(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        let full = ui.available_rect_before_wrap();
-        ui.allocate_rect(full, Sense::hover());
-
-        let cols = self.col_layout();
-        let map = RowMap { hidden: self.state.hidden_rows() };
-        let n_rows = map.disp(self.row_count());
-        let rh = self.row_h();
-        let digits = (map.sheet(n_rows - 1) + 1).to_string().len() as f32;
-        let rn_w = (16.0 + digits * 7.5).max(44.0);
-
-        let body = Rect::from_min_max(full.min + Vec2::new(rn_w, HEADER_HEIGHT), full.max);
-        let mut body_ui = ui.new_child(UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::Min)));
-        let sheet_id = self.state.sheet_name.clone();
-        let output = egui::ScrollArea::both()
-            .id_salt(("grid", sheet_id))
-            .auto_shrink([false, false])
-            .show_viewport(&mut body_ui, |ui, viewport| {
-                self.grid_body(ui, viewport, &cols, &map, n_rows, pal);
-            });
-        let offset = output.state.clamped_offset();
-        let visible_rows = (body.height() / rh).floor().max(1.0) as u32;
-        self.page_rows = visible_rows.saturating_sub(1).max(1);
-
-        self.grid_headers(ui, full, body, offset, &cols, &map, n_rows, rn_w, pal);
-
-        if !ui.input(|i| i.pointer.primary_down()) {
-            self.drag = Drag::None;
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn grid_body(&mut self, ui: &mut egui::Ui, viewport: Rect, cols: &ColLayout, map: &RowMap, n_rows: u32, pal: &Palette) {
-        let rh = self.row_h();
-        let size = Vec2::new(cols.total(), n_rows as f32 * rh);
-        let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
-        let origin = rect.min;
-        let to_screen = |x: f32, y: f32| Pos2::new(origin.x + x, origin.y + y);
-        // Takes a sheet row.
-        let cell_rect = |c: u32, r: u32| {
-            let d = map.disp(r);
-            Rect::from_min_max(
-                to_screen(cols.left(c), d as f32 * rh),
-                to_screen(cols.right(c), (d + 1) as f32 * rh),
-            )
-        };
-        let cell_at = |p: Pos2| -> (u32, u32) {
-            let x = p.x - origin.x;
-            let y = (p.y - origin.y).max(0.0);
-            (cols.col_at(x), map.sheet(((y / rh) as u32).min(n_rows - 1)))
-        };
-        // Filter buttons on the header row, and the list drop-down of the active cell.
-        let filter = self.state.filter();
-        let button_rect = |c: u32, r: u32| {
-            let cell = cell_rect(c, r);
-            let side = (cell.height() - 6.0).clamp(10.0, 18.0);
-            Rect::from_center_size(Pos2::new(cell.max.x - side / 2.0 - 3.0, cell.center().y), Vec2::splat(side))
-        };
-        let (cur_c, cur_r) = self.state.cursor();
-        let list_button = (!self.state.editing && self.state.validation_here().is_some_and(|v| v.dropdown))
-            .then(|| self.state.list_choices(cur_c, cur_r))
-            .flatten()
-            .map(|_| {
-                let cell = cell_rect(cur_c, cur_r);
-                Rect::from_min_size(Pos2::new(cell.max.x + 1.0, cell.min.y), Vec2::new(16.0, cell.height()))
-            });
-        let filter_button_at = |p: Pos2| -> Option<u32> {
-            let f = filter.as_ref()?;
-            (f.bounds.c0..=f.bounds.c1).find(|&c| button_rect(c, f.bounds.r0).contains(p))
-        };
-
-        // Grow the grid as the user scrolls near its end.
-        if viewport.max.y > size.y - rh * 10.0 && n_rows <= MAX_ROW {
-            self.extra_rows += 100;
-        }
-        if viewport.max.x > size.x - self.default_col_width * 3.0 && cols.n() <= MAX_COL {
-            self.extra_cols += 10;
-        }
-
-        // ---- interaction
-        let (shift, primary_pressed, primary_down) =
-            ui.input(|i| (i.modifiers.shift, i.pointer.primary_pressed(), i.pointer.primary_down()));
-        let pointer = ui.input(|i| i.pointer.interact_pos());
-
-        let on_button = pointer.is_some_and(|p| filter_button_at(p).is_some() || list_button.is_some_and(|b| b.contains(p)));
-        if resp.double_clicked() {
-            if let Some(p) = pointer.filter(|_| !on_button) {
-                let (c, r) = cell_at(p);
-                self.state.select_cell(c, r);
-                self.begin_edit(EditKind::Edit, None);
-            }
-        } else if primary_pressed && resp.hovered()
-            && let Some(p) = pointer {
-                let (c, r) = cell_at(p);
-                if let Some(fc) = filter_button_at(p) {
-                    if self.state.commit_edit() {
-                        let below = button_rect(fc, filter.as_ref().map_or(0, |f| f.bounds.r0)).right_bottom();
-                        let at = Pos2::new((below.x - 250.0).max(origin.x + viewport.min.x), below.y + 2.0);
-                        self.filter_popup = FilterPopup::new(&self.state, fc, at);
-                    }
-                } else if let Some(b) = list_button.filter(|b| b.contains(p)) {
-                    self.open_list_popup(b.left_bottom());
-                } else {
-                    if shift {
-                        self.state.extend_to(c, r);
-                    } else {
-                        self.state.select_cell(c, r);
-                    }
-                    self.drag = Drag::Cells;
-                }
-            }
-        if self.drag == Drag::Cells && primary_down
-            && let Some(p) = pointer {
-                let (c, r) = cell_at(p);
-                if (c, r) != self.state.sel_end {
-                    self.state.extend_to(c, r);
-                    ui.scroll_to_rect(cell_rect(c, r), None);
-                }
-            }
-        if resp.secondary_clicked()
-            && let Some(p) = pointer {
-                let (c, r) = cell_at(p);
-                if !self.state.in_selection(c, r) {
-                    self.state.select_cell(c, r);
-                }
-            }
-        let ctx = ui.ctx().clone();
-        resp.context_menu(|ui| {
-            if ui.button("Cut").clicked() {
-                self.cut(&ctx);
-                ui.close();
-            }
-            if ui.button("Copy").clicked() {
-                self.copy(&ctx);
-                ui.close();
-            }
-            if ui.button("Paste").clicked() {
-                self.paste(&ctx);
-                ui.close();
-            }
-            if ui.button("Clear contents").clicked() {
-                self.state.clear_selection();
-                ui.close();
-            }
-            ui.separator();
-            ui.menu_button("Sort", |ui| {
-                if ui.button("Smallest to largest").clicked() {
-                    self.run_data(|s| s.sort_by_cursor_column(false));
-                    ui.close();
-                }
-                if ui.button("Largest to smallest").clicked() {
-                    self.run_data(|s| s.sort_by_cursor_column(true));
-                    ui.close();
-                }
-            });
-            if ui.button("Filter by this value").clicked() {
-                self.run_data(|s| {
-                    let (c, r) = s.cursor();
-                    let text = s.cell_display(c, r);
-                    if s.filter().is_none() {
-                        s.toggle_filter()?;
-                    }
-                    s.set_filter(c, Some(potatosheet::model::rules::Criterion::Values { shown: [text.clone()].into(), blanks: text.is_empty() }))
-                });
-                ui.close();
-            }
-            if ui.button("Validation…").clicked() {
-                self.open_data_dialog(|s| DataDialog::Validation(ValidationDialog::new(s)));
-                ui.close();
-            }
-            if ui.button("Conditional formatting…").clicked() {
-                self.open_data_dialog(|_| DataDialog::Format(FormatDialog::new(false)));
-                ui.close();
-            }
-            ui.separator();
-            let (nc, nr) = self.state.cursor();
-            let has_note = self.state.has_note(nc, nr);
-            if ui.button(if has_note { "Edit note…" } else { "New note…" }).clicked() {
-                self.open_review_dialog(|s| ReviewDialog::Note(NoteDialog::new(s)));
-                ui.close();
-            }
-            if has_note && ui.button("Delete note").clicked() {
-                self.run_data(|s| s.set_note(nc, nr, ""));
-                ui.close();
-            }
-            ui.menu_button("Audit", |ui| {
-                if ui.button("Trace precedents").clicked() {
-                    self.run_data(|s| s.trace_precedents());
-                    ui.close();
-                }
-                if ui.button("Trace dependents").clicked() {
-                    self.run_data(|s| s.trace_dependents());
-                    ui.close();
-                }
-                if ui.button("Evaluate formula").clicked() {
-                    match self.state.start_evaluation() {
-                        Ok(()) => self.review_dialog = Some(ReviewDialog::Evaluate),
-                        Err(e) => self.state.status_message = e,
-                    }
-                    ui.close();
-                }
-                if ui.button("Where does this error start?").clicked() {
-                    self.run_data(|s| s.explain_error(true));
-                    ui.close();
-                }
-            });
-            ui.separator();
-            if ui.button("Σ Sum").clicked() {
-                self.insert_function("SUM");
-                ui.close();
-            }
-            if ui.button("Average").clicked() {
-                self.insert_function("AVERAGE");
-                ui.close();
-            }
-        });
-
-        if self.scroll_to_cursor {
-            let (c, r) = if self.state.sel_end.0 < MAX_COL && self.state.sel_end.1 < MAX_ROW {
-                self.state.sel_end
-            } else {
-                self.state.cursor()
-            };
-            if c < cols.n() && map.disp(r) < n_rows {
-                ui.scroll_to_rect(cell_rect(c, r).expand(2.0), None);
-            }
-            self.scroll_to_cursor = false;
-        }
-
-        // ---- painting (visible cells only)
-        let painter = ui.painter().clone();
-        let vis = viewport.translate(origin.to_vec2());
-        painter.rect_filled(vis, 0.0, pal.cell_bg);
-
-        let c_first = cols.col_at(viewport.min.x);
-        let c_last = cols.col_at(viewport.max.x);
-        let r_first = ((viewport.min.y / rh).floor().max(0.0) as u32).min(n_rows - 1);
-        let r_last = ((viewport.max.y / rh).ceil() as u32).min(n_rows - 1);
-
-        // Comparison results and traced cells.
-        let trace = self.state.trace.as_ref().filter(|t| t.sheet == self.state.sheet_name).cloned();
-        for d in r_first..=r_last {
-            let r = map.sheet(d);
-            for c in c_first..=c_last {
-                let tint = match self.state.diff_at(c, r) {
-                    Some(Change::Added) => Some(Color32::from_rgba_unmultiplied(60, 170, 80, 90)),
-                    Some(Change::Edited) => Some(Color32::from_rgba_unmultiplied(230, 180, 40, 110)),
-                    Some(Change::Removed) => Some(Color32::from_rgba_unmultiplied(210, 60, 60, 90)),
-                    Some(Change::Recalculated) => Some(Color32::from_rgba_unmultiplied(90, 120, 220, 70)),
-                    None => None,
-                };
-                if let Some(t) = tint {
-                    painter.rect_filled(cell_rect(c, r), 0.0, t);
-                }
-            }
-        }
-        if let Some(t) = &trace {
-            for (sheet, b, _) in &t.trace.precedents {
-                if *sheet != self.state.sheet_name || b.c0 > c_last || b.c1 < c_first {
-                    continue;
-                }
-                let area = Rect::from_min_max(cell_rect(b.c0.max(c_first), b.r0).min, cell_rect(b.c1.min(c_last), b.r1).max);
-                painter.rect_filled(area, 0.0, Color32::from_rgba_unmultiplied(70, 110, 220, 40));
-                painter.rect_stroke(area, 0.0, Stroke::new(1.5, Color32::from_rgb(70, 110, 220)), StrokeKind::Inside);
-            }
-        }
-
-        // Conditional formats: fills and data bars under everything else.
-        let mut looks = HashMap::new();
-        for d in r_first..=r_last {
-            let r = map.sheet(d);
-            for c in c_first..=c_last {
-                let Some(look) = self.state.cell_look(c, r) else { continue };
-                let rect = cell_rect(c, r);
-                if let Some([red, g, b]) = look.style.fill {
-                    painter.rect_filled(rect, 0.0, Color32::from_rgb(red, g, b));
-                }
-                if let Some((frac, [red, g, b])) = look.bar {
-                    let bar = Rect::from_min_size(rect.min + Vec2::new(2.0, 3.0), Vec2::new((rect.width() - 4.0) * frac, rect.height() - 6.0));
-                    let color = Color32::from_rgb(red, g, b);
-                    painter.rect_filled(bar, 1.0, color.gamma_multiply(0.55));
-                    painter.rect_stroke(bar, 1.0, Stroke::new(1.0, color), StrokeKind::Inside);
-                }
-                looks.insert((c, r), look);
-            }
-        }
-
-        let ((s_c0, s_r0), (s_c1, s_r1)) = self.state.selection();
-        let s_c1 = s_c1.min(cols.n() - 1);
-        let s_r1 = s_r1.min(map.sheet(n_rows - 1));
-        let sel_rect = Rect::from_min_max(cell_rect(s_c0, s_r0).min, cell_rect(s_c1, s_r1).max);
-        if self.state.has_range() {
-            painter.rect_filled(sel_rect, 0.0, pal.selection_fill);
-            let (cc, cr) = self.state.cursor();
-            let fill = looks.get(&(cc, cr)).and_then(|l| l.style.fill).map_or(pal.cell_bg, |[r, g, b]| Color32::from_rgb(r, g, b));
-            painter.rect_filled(cell_rect(cc, cr), 0.0, fill);
-        }
-
-        if self.state.settings.display.show_gridlines {
-            let stroke = Stroke::new(1.0, pal.grid_line);
-            for c in c_first..=c_last {
-                let x = origin.x + cols.right(c) - 0.5;
-                painter.line_segment([Pos2::new(x, vis.top()), Pos2::new(x, vis.bottom())], stroke);
-            }
-            for d in r_first..=r_last {
-                let y = origin.y + (d + 1) as f32 * rh - 0.5;
-                painter.line_segment([Pos2::new(vis.left(), y), Pos2::new(vis.right(), y)], stroke);
-            }
-        }
-
-        let font = self.grid_font();
-        let editing_inline = self.state.editing && self.edit_kind != EditKind::Bar;
-        let mut hovered_error: Option<String> = None;
-        let hover_cell = resp.hover_pos().map(cell_at);
-        for d in r_first..=r_last {
-            let r = map.sheet(d);
-            let views: Vec<CellView> = (c_first..=c_last).map(|c| self.state.cell_view(c, r)).collect();
-            for (i, view) in views.iter().enumerate() {
-                let c = c_first + i as u32;
-                if view.text.is_empty() || (editing_inline && (c, r) == self.state.cursor()) {
-                    continue;
-                }
-                if hover_cell == Some((c, r)) {
-                    hovered_error = view.error.clone();
-                }
-                let rect = cell_rect(c, r);
-                let look = looks.get(&(c, r));
-                let style = look.map(|l| l.style).unwrap_or_default();
-                let color = match style.text {
-                    Some([red, g, b]) => Color32::from_rgb(red, g, b),
-                    None if view.kind == CellKind::Error => pal.error_text,
-                    None => pal.cell_text,
-                };
-                let rect = match &filter {
-                    // Leave room for the filter button.
-                    Some(f) if f.bounds.r0 == r && (f.bounds.c0..=f.bounds.c1).contains(&c) => {
-                        Rect::from_min_max(rect.min, Pos2::new(button_rect(c, r).min.x - 1.0, rect.max.y))
-                    }
-                    _ => rect,
-                };
-                // Right-to-left text (Arabic, Hebrew) in reading order.
-                let shown = bidi::visual(&view.text).into_owned();
-                let galley = painter.layout_no_wrap(shown.clone(), font.clone(), color);
-                let pad = 6.0;
-                let fits = galley.size().x + pad * 2.0 <= rect.width();
-                let (text, align) = match view.kind {
-                    CellKind::Number if !fits => ("###".to_string(), Align2::RIGHT_CENTER),
-                    CellKind::Number => (shown, Align2::RIGHT_CENTER),
-                    CellKind::Boolean | CellKind::Error => (shown, Align2::CENTER_CENTER),
-                    // Text that reads from the right starts at the right edge.
-                    _ if bidi::is_rtl(&view.text) => (shown, Align2::RIGHT_CENTER),
-                    _ => (shown, Align2::LEFT_CENTER),
-                };
-
-                // Long text spills into empty neighbours, like other spreadsheets.
-                let mut clip = rect;
-                if view.kind == CellKind::Text && !fits {
-                    let mut j = i + 1;
-                    while j < views.len() && views[j].text.is_empty() && clip.width() < galley.size().x + pad * 2.0 {
-                        clip.max.x = cell_rect(c_first + j as u32, r).max.x;
-                        j += 1;
-                    }
-                    if clip.max.x > rect.max.x {
-                        // Hide the gridlines the text runs over.
-                        let spill = Rect::from_min_max(
-                            Pos2::new(rect.max.x - 1.0, rect.min.y),
-                            Pos2::new(clip.max.x - 1.0, rect.max.y - 1.0),
-                        );
-                        painter.rect_filled(spill, 0.0, style.fill.map_or(pal.cell_bg, |[r, g, b]| Color32::from_rgb(r, g, b)));
-                        for k in (i + 1)..j {
-                            let kc = c_first + k as u32;
-                            if self.state.in_selection(kc, r) && self.state.cursor() != (kc, r) {
-                                painter.rect_filled(cell_rect(kc, r).intersect(spill), 0.0, pal.selection_fill);
-                            }
-                        }
-                    }
-                }
-                let pos = match align {
-                    Align2::RIGHT_CENTER => Pos2::new(rect.right() - pad, rect.center().y),
-                    Align2::CENTER_CENTER => rect.center(),
-                    _ => Pos2::new(rect.left() + pad, rect.center().y),
-                };
-                let clipped = painter.with_clip_rect(clip.intersect(vis));
-                if style.is_empty() {
-                    clipped.text(pos, align, text, font.clone(), color);
-                } else {
-                    let format = egui::TextFormat {
-                        font_id: font.clone(),
-                        color,
-                        italics: style.italic,
-                        underline: if style.underline { Stroke::new(1.0, color) } else { Stroke::NONE },
-                        strikethrough: if style.strike { Stroke::new(1.0, color) } else { Stroke::NONE },
-                        ..Default::default()
-                    };
-                    let galley = painter.layout_job(egui::text::LayoutJob::single_section(text, format));
-                    let at = align.anchor_size(pos, galley.size()).min;
-                    if style.bold {
-                        clipped.galley(at + Vec2::new(0.6, 0.0), galley.clone(), color);
-                    }
-                    clipped.galley(at, galley, color);
-                }
-            }
-        }
-
-        // Filter buttons.
-        if let Some(f) = &filter
-            && (r_first..=r_last).contains(&map.disp(f.bounds.r0))
-            && !map.hidden.contains(&f.bounds.r0)
-        {
-            let hover = resp.hover_pos();
-            for c in f.bounds.c0.max(c_first)..=f.bounds.c1.min(c_last) {
-                let b = button_rect(c, f.bounds.r0);
-                let active = f.criteria.contains_key(&c);
-                let hot = hover.is_some_and(|p| b.contains(p));
-                painter.rect_filled(b, 3.0, if active { pal.accent } else if hot { pal.button_hover } else { pal.button_bg });
-                painter.rect_stroke(b, 3.0, Stroke::new(1.0, pal.border), StrokeKind::Inside);
-                let ink = if active { pal.on_accent } else { pal.header_text };
-                let m = b.center();
-                let w = b.width() * 0.22;
-                painter.add(egui::Shape::convex_polygon(
-                    vec![Pos2::new(m.x - w, m.y - w * 0.5), Pos2::new(m.x + w, m.y - w * 0.5), Pos2::new(m.x, m.y + w * 0.7)],
-                    ink,
-                    Stroke::NONE,
-                ));
-                if hot {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-            }
-        }
-
-        // Notes: a red triangle in the top-right corner; hovering shows the note.
-        let mut hovered_note = None;
-        for d in r_first..=r_last {
-            let r = map.sheet(d);
-            for c in c_first..=c_last {
-                if !self.state.has_note(c, r) {
-                    continue;
-                }
-                let rect = cell_rect(c, r);
-                let k = (rect.height() * 0.3).clamp(5.0, 8.0);
-                painter.add(egui::Shape::convex_polygon(
-                    vec![Pos2::new(rect.max.x - k - 1.0, rect.min.y + 1.0), Pos2::new(rect.max.x - 1.0, rect.min.y + 1.0), Pos2::new(rect.max.x - 1.0, rect.min.y + k + 1.0)],
-                    Color32::from_rgb(214, 40, 40),
-                    Stroke::NONE,
-                ));
-                if hover_cell == Some((c, r)) {
-                    hovered_note = self.state.note(c, r).map(|n| (rect, n));
-                }
-            }
-        }
-
-        // Trace arrows: from what a formula reads, to what reads it.
-        if let Some(t) = &trace {
-            let target = |c: u32, r: u32| cell_rect(c, r).center();
-            let blue = Color32::from_rgb(50, 90, 210);
-            let draw = |from: Pos2, to: Pos2, color: Color32, off_sheet: bool| {
-                if off_sheet {
-                    // A small sheet icon stands for cells on another sheet.
-                    let icon = Rect::from_center_size(from, Vec2::new(14.0, 11.0));
-                    painter.rect_filled(icon, 1.0, pal.cell_bg);
-                    painter.rect_stroke(icon, 1.0, Stroke::new(1.2, color), StrokeKind::Inside);
-                    painter.line_segment([icon.left_center() + Vec2::new(3.0, -2.0), icon.right_center() + Vec2::new(-3.0, -2.0)], Stroke::new(1.0, color));
-                    painter.line_segment([icon.left_center() + Vec2::new(3.0, 2.0), icon.right_center() + Vec2::new(-3.0, 2.0)], Stroke::new(1.0, color));
-                    painter.line_segment([from, to], Stroke::new(1.4, color));
-                } else {
-                    painter.circle_filled(from, 2.8, color);
-                    painter.line_segment([from, to], Stroke::new(1.4, color));
-                }
-                painter.arrow(to - (to - from).normalized() * 9.0, (to - from).normalized() * 9.0, Stroke::new(1.6, color));
-            };
-            let visible = |r: u32| !map.hidden.contains(&r);
-            let here = &self.state.sheet_name;
-            for a in &t.trace.arrows {
-                let ((fs, b), (ts, rc, rr)) = (&a.from, &a.to);
-                match (fs == here, ts == here) {
-                    (true, true) => {
-                        if !visible(b.r0) || !visible(*rr) {
-                            continue;
-                        }
-                        let area = Rect::from_min_max(cell_rect(b.c0, b.r0).min, cell_rect(b.c1, b.r1).max);
-                        let from = if b.area() == 1 { area.center() } else { area.left_top() + Vec2::splat(4.0) };
-                        draw(from, target(*rc, *rr), blue, false);
-                    }
-                    // Read from another sheet: the icon sits above-left of the reader.
-                    (false, true) if visible(*rr) => {
-                        let to = target(*rc, *rr);
-                        draw(to + Vec2::new(-40.0, -26.0), to, Color32::from_gray(90), true);
-                    }
-                    // Read by a formula on another sheet.
-                    (true, false) if visible(b.r0) => {
-                        let from = target(b.c0, b.r0);
-                        draw(from, from + Vec2::new(44.0, 28.0), Color32::from_gray(90), true);
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // Red circles around data that breaks its validation rule.
-        if self.circle_invalid {
-            let generation = self.state.workbook.generation();
-            let stale = !matches!(&self.invalid_cache, Some((s, g, _)) if *s == self.state.sheet_name && *g == generation);
-            if stale {
-                self.invalid_cache = Some((self.state.sheet_name.clone(), generation, self.state.invalid_cells()));
-            }
-            if let Some((_, _, cells)) = &self.invalid_cache {
-                for &(c, r) in cells {
-                    let d = map.disp(r);
-                    if (c_first..=c_last).contains(&c) && (r_first..=r_last).contains(&d) && !map.hidden.contains(&r) {
-                        let rect = cell_rect(c, r);
-                        painter.add(egui::Shape::ellipse_stroke(rect.center(), rect.size() / 2.0 + Vec2::new(1.0, 2.0), Stroke::new(1.6, Color32::from_rgb(220, 30, 30))));
-                    }
-                }
-            }
-        }
-
-        // Selection outline and active cell.
-        if self.state.has_range() {
-            painter.rect_stroke(sel_rect, 0.0, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
-        }
-        let (cc, cr) = self.state.cursor();
-        let active = cell_rect(cc, cr);
-        painter.rect_stroke(active, 0.0, Stroke::new(2.0, pal.accent), StrokeKind::Inside);
-        if let Some(b) = list_button {
-            painter.rect_filled(b, 2.0, pal.button_bg);
-            painter.rect_stroke(b, 2.0, Stroke::new(1.0, pal.border), StrokeKind::Inside);
-            painter.text(b.center(), Align2::CENTER_CENTER, "▾", FontId::proportional(12.0), pal.header_text);
-            if ui.input(|i| i.modifiers.alt && i.key_pressed(Key::ArrowDown)) && !self.modal_open() {
-                self.open_list_popup(b.left_bottom());
-            }
-        }
-        // The rule's input message, beside the active cell.
-        if !self.modal_open()
-            && let Some((title, message)) = self.state.input_message(cc, cr)
-        {
-            egui::Area::new(Id::unique("input_message"))
-                .order(egui::Order::Tooltip)
-                .fixed_pos(active.right_bottom() + Vec2::new(4.0, 4.0))
-                .interactable(false)
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_max_width(260.0);
-                        if !title.is_empty() {
-                            ui.label(RichText::new(title).strong());
-                        }
-                        ui.label(message);
-                    });
-                });
-        }
-
-        // Inline editor over the active cell, widening to fit what is typed.
-        if editing_inline {
-            let text_w = painter
-                .layout_no_wrap(self.state.edit_buffer.clone(), font.clone(), pal.cell_text)
-                .size()
-                .x;
-            let mut edit_rect = active;
-            edit_rect.max.x = (active.min.x + text_w + 24.0).max(active.max.x).min(vis.max.x.max(active.max.x));
-            painter.rect_filled(edit_rect, 0.0, pal.cell_bg);
-            painter.rect_stroke(edit_rect, 0.0, Stroke::new(2.0, pal.accent), StrokeKind::Inside);
-            let mut child = ui.new_child(UiBuilder::new().max_rect(edit_rect.shrink2(Vec2::new(5.0, 2.0))));
-            let mut layouter = bidi_layouter(font.clone());
-            let rtl = bidi::has_rtl(&self.state.edit_buffer);
-            let mut edit = egui::TextEdit::singleline(&mut self.state.edit_buffer)
-                .id(inline_id())
-                .frame(egui::Frame::NONE)
-                .font(font.clone())
-                .desired_width(edit_rect.width() - 10.0);
-            if rtl {
-                edit = edit.layouter(&mut layouter);
-            }
-            let mut out = edit.show(&mut child);
-            if self.focus_inline {
-                out.response.request_focus();
-                self.focus_inline = false;
-            }
-            if self.caret_to_end {
-                let n = self.state.edit_buffer.chars().count();
-                out.state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(n))));
-                out.state.store(ui.ctx(), out.response.id);
-                self.caret_to_end = false;
-            }
-        }
-
-        if let Some((rect, note)) = hovered_note.filter(|_| !self.modal_open()) {
-            egui::Area::new(Id::unique("note_hover"))
-                .order(egui::Order::Tooltip)
-                .fixed_pos(rect.right_top() + Vec2::new(6.0, 0.0))
-                .interactable(false)
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::popup(ui.style()).fill(Color32::from_rgb(255, 250, 205)).show(ui, |ui| {
-                        ui.set_max_width(260.0);
-                        if !note.author.is_empty() {
-                            ui.label(RichText::new(format!("{}:", note.author)).strong().color(Color32::from_rgb(40, 40, 40)));
-                        }
-                        ui.label(RichText::new(&note.text).color(Color32::from_rgb(40, 40, 40)));
-                    });
-                });
-        } else if let Some(err) = hovered_error {
-            resp.on_hover_ui_at_pointer(|ui| {
-                ui.label(RichText::new(err).color(pal.error_text));
-            });
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn grid_headers(
-        &mut self,
-        ui: &mut egui::Ui,
-        full: Rect,
-        body: Rect,
-        offset: Vec2,
-        cols: &ColLayout,
-        map: &RowMap,
-        n_rows: u32,
-        rn_w: f32,
-        pal: &Palette,
-    ) {
-        let rh = self.row_h();
-        let col_strip = Rect::from_min_max(Pos2::new(body.min.x, full.min.y), Pos2::new(full.max.x, body.min.y));
-        let row_strip = Rect::from_min_max(Pos2::new(full.min.x, body.min.y), Pos2::new(body.min.x, full.max.y));
-        let corner = Rect::from_min_max(full.min, body.min);
-        let col_x = |c: u32| body.min.x + cols.left(c) - offset.x;
-        let col_x_end = |c: u32| body.min.x + cols.right(c) - offset.x;
-        let row_y = |d: u32| body.min.y + d as f32 * rh - offset.y;
-
-        let ((s_c0, s_r0), (s_c1, s_r1)) = self.state.selection();
-        let whole_cols = s_r0 == 0 && s_r1 == MAX_ROW;
-        let whole_rows = s_c0 == 0 && s_c1 == MAX_COL;
-        let header_font = FontId::proportional(12.5);
-        let border = Stroke::new(1.0, pal.grid_line);
-
-        // ---- column header
-        let painter = ui.painter_at(col_strip);
-        painter.rect_filled(col_strip, 0.0, pal.header_bg);
-        let c_first = cols.col_at(offset.x);
-        let c_last = cols.col_at(offset.x + col_strip.width());
-        for c in c_first..=c_last {
-            let r = Rect::from_min_max(Pos2::new(col_x(c), col_strip.min.y), Pos2::new(col_x_end(c), col_strip.max.y));
-            let active = (s_c0..=s_c1).contains(&c);
-            if active {
-                painter.rect_filled(r, 0.0, if whole_cols { pal.accent.gamma_multiply(0.45) } else { pal.header_active_bg });
-                painter.rect_filled(Rect::from_min_max(Pos2::new(r.min.x, r.max.y - 2.0), r.max), 0.0, pal.accent);
-            }
-            painter.line_segment([r.right_top(), r.right_bottom()], border);
-            painter.text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                col_label(c),
-                header_font.clone(),
-                if active { pal.header_active_text } else { pal.header_text },
-            );
-        }
-        painter.line_segment([col_strip.left_bottom(), col_strip.right_bottom()], border);
-
-        // ---- row header
-        let painter = ui.painter_at(row_strip);
-        painter.rect_filled(row_strip, 0.0, pal.header_bg);
-        let r_first = ((offset.y / rh).floor() as u32).min(n_rows - 1);
-        let r_last = (((offset.y + row_strip.height()) / rh).ceil() as u32).min(n_rows - 1);
-        for d in r_first..=r_last {
-            let row = map.sheet(d);
-            let r = Rect::from_min_max(Pos2::new(row_strip.min.x, row_y(d)), Pos2::new(row_strip.max.x, row_y(d) + rh));
-            let active = (s_r0..=s_r1).contains(&row);
-            if active {
-                painter.rect_filled(r, 0.0, if whole_rows { pal.accent.gamma_multiply(0.45) } else { pal.header_active_bg });
-                painter.rect_filled(Rect::from_min_max(Pos2::new(r.max.x - 2.0, r.min.y), r.max), 0.0, pal.accent);
-            }
-            painter.line_segment([r.left_bottom(), r.right_bottom()], border);
-            painter.text(
-                Pos2::new(r.max.x - 8.0, r.center().y),
-                Align2::RIGHT_CENTER,
-                (row + 1).to_string(),
-                header_font.clone(),
-                if active { pal.header_active_text } else { pal.header_text },
-            );
-            if map.gap_above(row) {
-                // Hidden rows sit here.
-                painter.line_segment([r.left_top(), r.right_top()], Stroke::new(2.0, pal.accent));
-            }
-        }
-        painter.line_segment([row_strip.right_top(), row_strip.right_bottom()], border);
-
-        // ---- corner (select all)
-        let painter = ui.painter_at(corner);
-        painter.rect_filled(corner, 0.0, pal.header_bg);
-        let tri = vec![
-            Pos2::new(corner.max.x - 5.0, corner.min.y + 8.0),
-            Pos2::new(corner.max.x - 5.0, corner.max.y - 5.0),
-            Pos2::new(corner.max.x - (HEADER_HEIGHT - 13.0), corner.max.y - 5.0),
-        ];
-        painter.add(egui::Shape::convex_polygon(tri, pal.grid_line.gamma_multiply(2.0), Stroke::NONE));
-        painter.line_segment([corner.right_top(), corner.right_bottom()], border);
-        painter.line_segment([corner.left_bottom(), corner.right_bottom()], border);
-        let _ = rn_w;
-
-        // ---- interaction
-        let (shift, pressed, down, pointer) = ui.input(|i| {
-            (i.modifiers.shift, i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos())
-        });
-        let corner_resp = ui.interact(corner, Id::unique("grid_corner"), Sense::click());
-        if corner_resp.on_hover_text("Select all (Ctrl+A)").clicked() {
-            self.state.select_all();
-        }
-
-        let col_resp = ui.interact(col_strip, Id::unique("grid_col_header"), Sense::click_and_drag());
-        let col_under = |x: f32| cols.col_at(x - body.min.x + offset.x);
-        // Is the pointer on a column's right border?
-        let border_hit = |x: f32| -> Option<u32> {
-            let c = col_under(x);
-            if (x - col_x_end(c)).abs() <= RESIZE_GRAB {
-                Some(c)
-            } else if c > 0 && (x - col_x(c)).abs() <= RESIZE_GRAB {
-                Some(c - 1)
-            } else {
-                None
-            }
-        };
-        if let Some(p) = col_resp.hover_pos()
-            && (border_hit(p.x).is_some() || matches!(self.drag, Drag::Resize { .. })) {
-                ui.ctx().set_cursor_icon(CursorIcon::ResizeColumn);
-            }
-        if col_resp.double_clicked() {
-            if let Some(c) = pointer.and_then(|p| border_hit(p.x)) {
-                let painter = ui.painter().clone();
-                self.autofit(c, &painter);
-            }
-        } else if pressed && col_resp.hovered()
-            && let Some(p) = pointer {
-                if let Some(c) = border_hit(p.x) {
-                    self.drag = Drag::Resize { col: c, start_width: self.col_width(c), start_x: p.x };
-                } else {
-                    let c = col_under(p.x);
-                    if shift {
-                        self.state.extend_to(c, MAX_ROW);
-                    } else {
-                        self.state.select_column(c);
-                    }
-                    self.drag = Drag::Columns;
-                }
-            }
-        if let Some(p) = pointer.filter(|_| down) {
-            match self.drag {
-                Drag::Resize { col, start_width, start_x } => {
-                    ui.ctx().set_cursor_icon(CursorIcon::ResizeColumn);
-                    self.set_col_width(col, start_width + (p.x - start_x));
-                }
-                Drag::Columns => self.state.extend_to(col_under(p.x), MAX_ROW),
-                Drag::Rows => {
-                    let row = map.sheet((((p.y - body.min.y + offset.y) / rh).max(0.0) as u32).min(n_rows - 1));
-                    self.state.extend_to(MAX_COL, row);
-                }
-                _ => {}
-            }
-        }
-
-        let row_resp = ui.interact(row_strip, Id::unique("grid_row_header"), Sense::click_and_drag());
-        if pressed && row_resp.hovered()
-            && let Some(p) = pointer {
-                let row = map.sheet((((p.y - body.min.y + offset.y) / rh).max(0.0) as u32).min(n_rows - 1));
-                if shift {
-                    self.state.extend_to(MAX_COL, row);
-                } else {
-                    self.state.select_row(row);
-                }
-                self.drag = Drag::Rows;
-            }
-        if row_resp.secondary_clicked()
-            && let Some(p) = pointer
-        {
-            let row = map.sheet((((p.y - body.min.y + offset.y) / rh).max(0.0) as u32).min(n_rows - 1));
-            let ((_, r0), (_, r1)) = self.state.selection();
-            if !(r0..=r1).contains(&row) {
-                self.state.select_row(row);
-            }
-        }
-        row_resp.context_menu(|ui| {
-            if ui.button("Hide rows").clicked() {
-                self.state.set_rows_hidden(true);
-                ui.close();
-            }
-            if ui.button("Unhide rows").on_hover_text("Select the rows around the hidden ones first").clicked() {
-                self.state.set_rows_hidden(false);
-                ui.close();
-            }
-        });
     }
 
     // ------------------------------------------------------- tabs + status
 
     fn render_sheet_tabs(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let ctx = ui.ctx().clone();
         egui::Frame::new()
             .fill(pal.tab_bar_bg)
             .stroke(Stroke::new(1.0, pal.border))
-            .inner_margin(egui::Margin::symmetric(8, 4))
+            .inner_margin(egui::Margin { left: 6, right: 8, top: 0, bottom: 0 })
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let tab_h = 30.0;
+                    // Previous / next sheet.
+                    for (icon, step, tip) in [(Icon::ChevronLeft, -1, "Previous sheet"), (Icon::ChevronRight, 1, "Next sheet")] {
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, tab_h), Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(rect.shrink2(Vec2::new(0.0, 4.0)), CornerRadius::same(4), pal.button_hover);
+                        }
+                        icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(12.0)), icon, ink(pal));
+                        if resp.on_hover_text(tip).clicked() && self.state.commit_edit() {
+                            self.state.cycle_sheet(step);
+                        }
+                    }
+                    ui.add_space(6.0);
+
                     let names = self.state.workbook.visible_sheet_names();
                     let can_delete = names.len() > 1;
                     let hidden = self.state.hidden_sheets();
                     let last = names.len().saturating_sub(1);
-                    for (index, name) in names.into_iter().enumerate() {
-                        let active = name == self.state.sheet_name;
-
-                        if let Some(rename) = self.rename.as_mut().filter(|r| r.sheet == name) {
-                            let resp = ui.add(egui::TextEdit::singleline(&mut rename.text).desired_width(100.0));
-                            if rename.focus {
-                                resp.request_focus();
-                                rename.focus = false;
-                            }
-                            if resp.lost_focus() {
-                                let cancelled = ui.input(|i| i.key_pressed(Key::Escape));
-                                let r = self.rename.take().expect("rename in progress");
-                                if !cancelled {
-                                    if let Err(e) = self.state.rename_sheet(&r.sheet, &r.text) {
-                                        self.state.status_message = e;
-                                    } else if let Some(widths) = self.col_widths.remove(&r.sheet) {
-                                        self.col_widths.insert(r.text.trim().to_string(), widths);
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-
-                        let text = if active {
-                            RichText::new(bidi::visual(&name)).strong().color(pal.header_active_text)
-                        } else {
-                            RichText::new(bidi::visual(&name)).color(pal.header_text)
-                        };
-                        let resp = egui::Frame::new()
-                            .fill(if active { pal.tab_active_bg } else { pal.tab_inactive_bg })
-                            .stroke(Stroke::new(1.0, pal.border))
-                            .corner_radius(CornerRadius { nw: 0, ne: 0, sw: 6, se: 6 })
-                            .inner_margin(egui::Margin::symmetric(14, 4))
-                            .show(ui, |ui| ui.add(egui::Label::new(text).sense(Sense::click()).selectable(false)))
-                            .inner;
-                        if active {
-                            let bar = Rect::from_min_max(
-                                Pos2::new(resp.rect.left() - 12.0, resp.rect.bottom() + 2.0),
-                                Pos2::new(resp.rect.right() + 12.0, resp.rect.bottom() + 4.0),
-                            );
-                            ui.painter().rect_filled(bar, 1.0, pal.accent);
-                        }
-                        if let Some([r, g, b]) = self.state.workbook.get_sheet(&name).and_then(|s| s.tab_color()) {
-                            let stripe = Rect::from_min_max(
-                                Pos2::new(resp.rect.left() - 10.0, resp.rect.top() - 3.0),
-                                Pos2::new(resp.rect.right() + 10.0, resp.rect.top() - 1.0),
-                            );
-                            ui.painter().rect_filled(stripe, 1.0, Color32::from_rgb(r, g, b));
-                        }
-                        let resp = resp.on_hover_text("Double-click to rename, right-click for more");
-                        if resp.double_clicked() {
-                            self.state.commit_edit();
-                            self.rename = Some(Rename { sheet: name.clone(), text: name.clone(), focus: true });
-                        } else if resp.clicked() && !active {
-                            let _ = self.state.switch_sheet(&name);
-                        }
-                        resp.context_menu(|ui| {
-                            if ui.button("Rename").clicked() {
-                                self.state.commit_edit();
-                                self.rename = Some(Rename { sheet: name.clone(), text: name.clone(), focus: true });
-                                ui.close();
-                            }
-                            if ui.button("Duplicate").clicked() {
-                                self.state.commit_edit();
-                                if let Err(e) = self.state.duplicate_sheet(&name, None) {
-                                    self.state.status_message = e;
-                                }
-                                ui.close();
-                            }
+                    let room = (ui.available_width() - 40.0).max(80.0);
+                    let mut drawn: Vec<(String, Rect, bool)> = Vec::new();
+                    egui::ScrollArea::horizontal()
+                        .id_salt("sheet_tabs")
+                        .max_width(room)
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                if ui.add_enabled(index > 0, egui::Button::new("◀ Move")).clicked() {
-                                    let _ = self.state.move_sheet_by(&name, -1);
-                                }
-                                if ui.add_enabled(index < last, egui::Button::new("Move ▶")).clicked() {
-                                    let _ = self.state.move_sheet_by(&name, 1);
-                                }
-                            });
-                            ui.menu_button("Tab colour", |ui| {
-                                for (label, [r, g, b]) in TAB_COLORS {
-                                    let item = RichText::new(format!("■ {}", label)).color(Color32::from_rgb(r, g, b));
-                                    if ui.button(item).clicked() {
-                                        let _ = self.state.set_tab_color(&name, Some([r, g, b]));
-                                        ui.close();
-                                    }
-                                }
-                                if ui.button("No colour").clicked() {
-                                    let _ = self.state.set_tab_color(&name, None);
-                                    ui.close();
-                                }
-                            });
-                            ui.separator();
-                            if ui.add_enabled(can_delete, egui::Button::new("Hide")).clicked() {
-                                self.state.commit_edit();
-                                if let Err(e) = self.state.hide_sheet(&name) {
-                                    self.state.status_message = e;
-                                }
-                                ui.close();
-                            }
-                            if !hidden.is_empty() {
-                                ui.menu_button("Unhide", |ui| {
-                                    for h in &hidden {
-                                        if ui.button(h).clicked() {
-                                            if let Err(e) = self.state.unhide_sheet(h) {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                for (index, name) in names.iter().enumerate() {
+                                    let active = *name == self.state.sheet_name;
+                                    if let Some(rename) = self.rename.as_mut().filter(|r| r.sheet == *name) {
+                                        let resp = ui.add_sized(
+                                            Vec2::new(120.0, tab_h - 6.0),
+                                            egui::TextEdit::singleline(&mut rename.text),
+                                        );
+                                        if rename.focus {
+                                            resp.request_focus();
+                                            rename.focus = false;
+                                        }
+                                        if resp.lost_focus() {
+                                            let cancelled = ui.input(|i| i.key_pressed(Key::Escape));
+                                            let r = self.rename.take().expect("rename in progress");
+                                            if !cancelled
+                                                && let Err(e) = self.state.rename_sheet(&r.sheet, &r.text)
+                                            {
                                                 self.state.status_message = e;
                                             }
-                                            ui.close();
+                                        }
+                                        continue;
+                                    }
+                                    let shown = bidi::visual(name).into_owned();
+                                    let font = FontId::proportional(13.0);
+                                    let tw = ui.painter().layout_no_wrap(shown.clone(), font.clone(), pal.chrome_text).size().x;
+                                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(tw + 30.0, tab_h), Sense::click_and_drag());
+                                    let p = ui.painter();
+                                    let color = self.state.workbook.get_sheet(name).and_then(|s| s.tab_color()).map(|[r, g, b]| Color32::from_rgb(r, g, b));
+                                    if active {
+                                        let body = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y - 1.0));
+                                        p.rect_filled(body, CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, pal.tab_active_bg);
+                                        p.line_segment([body.left_top(), body.left_bottom()], Stroke::new(1.0, pal.border));
+                                        p.line_segment([body.right_top(), body.right_bottom()], Stroke::new(1.0, pal.border));
+                                        let bar = Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - 5.0), Vec2::new(tw + 4.0, 3.0));
+                                        p.rect_filled(bar, CornerRadius::same(2), color.unwrap_or(pal.accent));
+                                        p.text(rect.center() - Vec2::new(0.0, 1.0), Align2::CENTER_CENTER, &shown, font.clone(), pal.tab_text_active);
+                                        p.text(rect.center() + Vec2::new(0.4, -1.0), Align2::CENTER_CENTER, &shown, font, pal.tab_text_active);
+                                    } else {
+                                        if resp.hovered() {
+                                            p.rect_filled(rect.shrink2(Vec2::new(1.0, 3.0)), CornerRadius::same(4), pal.button_hover);
+                                        }
+                                        if let Some(c) = color {
+                                            let bar = Rect::from_min_max(Pos2::new(rect.left() + 4.0, rect.bottom() - 4.0), Pos2::new(rect.right() - 4.0, rect.bottom() - 1.0));
+                                            p.rect_filled(bar, CornerRadius::same(1), c);
+                                        }
+                                        p.text(rect.center() - Vec2::new(0.0, 1.0), Align2::CENTER_CENTER, &shown, font, pal.chrome_text);
+                                        let next_active = names.get(index + 1).is_some_and(|n| *n == self.state.sheet_name);
+                                        if index < last && !next_active {
+                                            p.line_segment(
+                                                [Pos2::new(rect.right(), rect.top() + 8.0), Pos2::new(rect.right(), rect.bottom() - 8.0)],
+                                                Stroke::new(1.0, pal.border),
+                                            );
                                         }
                                     }
-                                });
-                            }
-                            if ui.add_enabled(can_delete, egui::Button::new("Delete")).clicked() {
-                                if let Err(e) = self.state.delete_sheet(&name) {
-                                    self.state.status_message = e;
+                                    let resp = resp.on_hover_text("Click to open · double-click to rename · drag to move · right-click for more");
+                                    drawn.push((name.clone(), rect, resp.dragged()));
+                                    if resp.double_clicked() {
+                                        self.state.commit_edit();
+                                        self.rename = Some(Rename { sheet: name.clone(), text: name.clone(), focus: true });
+                                    } else if (resp.clicked() || resp.drag_started()) && !active && self.state.commit_edit() {
+                                        let _ = self.state.switch_sheet(name);
+                                    }
+                                    resp.context_menu(|ui| {
+                                        if ribbon::menu_row(ui, pal, Icon::Sheet, "Insert Sheet", "", true, None).clicked() {
+                                            ui.close();
+                                            self.run(Cmd::InsertSheet, &ctx);
+                                        }
+                                        if ribbon::menu_row(ui, pal, Icon::Delete, "Delete", "", can_delete, None).clicked() {
+                                            ui.close();
+                                            self.state.commit_edit();
+                                            self.confirm_delete = Some(name.clone());
+                                        }
+                                        if ribbon::menu_row(ui, pal, Icon::Rename, "Rename", "", true, None).clicked() {
+                                            ui.close();
+                                            self.state.commit_edit();
+                                            self.rename = Some(Rename { sheet: name.clone(), text: name.clone(), focus: true });
+                                        }
+                                        if ribbon::menu_row(ui, pal, Icon::SheetDuplicate, "Duplicate", "", true, None).clicked() {
+                                            ui.close();
+                                            self.state.commit_edit();
+                                            if let Err(e) = self.state.duplicate_sheet(name, None) {
+                                                self.state.status_message = e;
+                                            }
+                                        }
+                                        if ribbon::menu_row(ui, pal, Icon::ChevronLeft, "Move Left", "", index > 0, None).clicked() {
+                                            ui.close();
+                                            let _ = self.state.move_sheet_by(name, -1);
+                                        }
+                                        if ribbon::menu_row(ui, pal, Icon::ChevronRight, "Move Right", "", index < last, None).clicked() {
+                                            ui.close();
+                                            let _ = self.state.move_sheet_by(name, 1);
+                                        }
+                                        ui.menu_button("      Tab Color", |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.set_max_width(200.0);
+                                                for (label, [r, g, b]) in TAB_COLORS {
+                                                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                                                    ui.painter().rect_filled(rect.shrink(2.0), CornerRadius::same(3), Color32::from_rgb(r, g, b));
+                                                    if resp.hovered() {
+                                                        ui.painter().rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.5, pal.chrome_text), StrokeKind::Inside);
+                                                    }
+                                                    if resp.on_hover_text(label).clicked() {
+                                                        let _ = self.state.set_tab_color(name, Some([r, g, b]));
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                            if ribbon::menu_row(ui, pal, Icon::Cross, "No Color", "", true, None).clicked() {
+                                                let _ = self.state.set_tab_color(name, None);
+                                                ui.close();
+                                            }
+                                        });
+                                        ui.separator();
+                                        if ribbon::menu_row(ui, pal, Icon::HideRows, "Hide", "", can_delete, None).clicked() {
+                                            ui.close();
+                                            self.state.commit_edit();
+                                            if let Err(e) = self.state.hide_sheet(name) {
+                                                self.state.status_message = e;
+                                            }
+                                        }
+                                        ui.add_enabled_ui(!hidden.is_empty(), |ui| {
+                                            ui.menu_button("      Unhide", |ui| {
+                                                for h in &hidden {
+                                                    if ui.button(h).clicked() {
+                                                        if let Err(e) = self.state.unhide_sheet(h) {
+                                                            self.state.status_message = e;
+                                                        }
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                        });
+                                        let protected = self.state.sheet_protection().is_some() && active;
+                                        let label = if protected { "Unprotect Sheet…" } else { "Protect Sheet…" };
+                                        if ribbon::menu_row(ui, pal, Icon::Lock, label, "", active, None).clicked() {
+                                            ui.close();
+                                            self.run(Cmd::ProtectSheet, &ctx);
+                                        }
+                                    });
                                 }
-                                self.col_widths.remove(&name);
-                                ui.close();
-                            }
+                            });
                         });
+                    // Drag a tab past its neighbour to move it.
+                    if let Some(k) = drawn.iter().position(|(_, _, dragging)| *dragging)
+                        && let Some(p) = ui.input(|i| i.pointer.interact_pos())
+                    {
+                        let name = drawn[k].0.clone();
+                        if k > 0 && p.x < drawn[k - 1].1.center().x {
+                            let _ = self.state.move_sheet_by(&name, -1);
+                        } else if k + 1 < drawn.len() && p.x > drawn[k + 1].1.center().x {
+                            let _ = self.state.move_sheet_by(&name, 1);
+                        }
                     }
                     ui.add_space(6.0);
-                    if ui.button(" + ").on_hover_text("Add sheet").clicked() {
-                        self.state.add_sheet();
+                    // New sheet: a plus in a circle.
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, tab_h), Sense::click());
+                    let c = rect.center();
+                    if resp.hovered() {
+                        ui.painter().circle_filled(c, 11.0, pal.button_hover);
+                    }
+                    ui.painter().circle_stroke(c, 9.0, Stroke::new(1.2, pal.chrome_subtle));
+                    icons::paint(ui.painter(), Rect::from_center_size(c, Vec2::splat(12.0)), Icon::Plus, Ink::mono(pal.chrome_subtle, pal.tab_bar_bg));
+                    if resp.on_hover_text(format!("New sheet ({})", keys_text("Shift+F11"))).clicked() {
+                        self.run(Cmd::InsertSheet, &ctx);
                     }
                 });
             });
     }
 
     fn render_status_bar(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let ctx = ui.ctx().clone();
         egui::Frame::new()
             .fill(pal.chrome_bg)
-            .stroke(Stroke::new(1.0, pal.border))
-            .inner_margin(egui::Margin::symmetric(10, 3))
+            .inner_margin(egui::Margin { left: 10, right: 10, top: 2, bottom: 2 })
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    ui.set_min_height(22.0);
+                    let small = |t: &str| RichText::new(t).size(12.0);
                     let mode = match (self.state.editing, self.edit_kind) {
-                        (false, _) => "READY",
-                        (true, EditKind::Enter) => "ENTER",
-                        (true, _) => "EDIT",
+                        (false, _) => "Ready",
+                        (true, EditKind::Enter) => "Enter",
+                        (true, _) => "Edit",
                     };
-                    egui::Frame::new()
-                        .fill(pal.accent)
-                        .corner_radius(CornerRadius::same(3))
-                        .inner_margin(egui::Margin::symmetric(6, 0))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(mode).strong().size(11.0).color(pal.on_accent));
-                        });
-                    ui.label(RichText::new(&self.state.status_message).size(11.5).color(pal.chrome_text));
+                    ui.label(small(mode).color(pal.chrome_text));
+                    if self.state.sheet_protection().is_some() {
+                        ui.add_space(6.0);
+                        icons::icon_label(ui, Icon::Lock, 13.0, ink(pal));
+                        ui.label(small("Protected").color(pal.chrome_subtle));
+                    }
+                    if self.state.filter().is_some() {
+                        ui.add_space(6.0);
+                        icons::icon_label(ui, Icon::Filter, 13.0, ink(pal));
+                        ui.label(small("Filter mode").color(pal.chrome_subtle));
+                    }
+                    if self.state.diff_view.is_some() {
+                        ui.add_space(6.0);
+                        icons::icon_label(ui, Icon::Compare, 13.0, ink(pal));
+                        ui.label(small("Comparing").color(pal.chrome_subtle));
+                    }
+                    ui.add_space(12.0);
+                    let status_w = (ui.available_width() - 520.0).max(60.0);
+                    ui.allocate_ui(Vec2::new(status_w, 20.0), |ui| {
+                        ui.add(egui::Label::new(small(&self.state.status_message).color(pal.chrome_subtle)).truncate());
+                    });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 16.0;
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        // ---- zoom: − slider + and the percentage
+                        let pct = format!("{:.0}%", self.zoom * 100.0);
+                        let resp = ui.add(egui::Button::new(small(&pct).color(pal.chrome_text)).frame(false).min_size(Vec2::new(42.0, 0.0)));
+                        let resp = resp.on_hover_text("Zoom level");
+                        egui::Popup::menu(&resp).show(|ui| self.zoom_menu(ui, pal));
+                        let zoom_button = |ui: &mut egui::Ui, icon: Icon, tip: &str| -> bool {
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                            if resp.hovered() {
+                                ui.painter().rect_filled(rect, CornerRadius::same(3), pal.button_hover);
+                            }
+                            icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(11.0)), icon, Ink::mono(pal.chrome_text, pal.chrome_bg));
+                            resp.on_hover_text(tip).clicked()
+                        };
+                        if zoom_button(ui, Icon::Plus, "Zoom In") {
+                            self.run(Cmd::ZoomIn, &ctx);
+                        }
+                        self.zoom_slider(ui, pal);
+                        if zoom_button(ui, Icon::Minimize, "Zoom Out") {
+                            self.run(Cmd::ZoomOut, &ctx);
+                        }
+                        ui.add_space(12.0);
+
+                        // ---- figures for the selection; right-click to choose them
                         let (c, r) = self.state.cursor();
                         let summary = self.state.status_summary();
-                        if !summary.is_empty() {
-                            // Right-to-left layout: add in reverse to read left to right.
-                            for (label, value) in summary.iter().rev() {
-                                ui.label(
-                                    RichText::new(format!("{}: {}", label, value)).size(11.5).color(pal.chrome_text),
-                                );
+                        let figures = ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.x = 18.0;
+                            if !summary.is_empty() {
+                                // Right-to-left layout: add in reverse to read left to right.
+                                for (label, value) in summary.iter().rev() {
+                                    ui.label(small(&format!("{}: {}", label, value)).color(pal.chrome_text));
+                                }
+                            } else if let Some(err) = self.state.cell_view(c, r).error {
+                                ui.label(small(&err).color(pal.chrome_subtle));
                             }
-                        } else if let Some(err) = self.state.cell_view(c, r).error {
-                            ui.label(RichText::new(err).size(11.5).color(pal.chrome_subtle));
-                        }
+                        });
+                        let area = ui.interact(figures.response.rect.expand(4.0), Id::unique("status_figures"), Sense::click());
+                        area.context_menu(|ui| {
+                            ui.label(RichText::new("Customize Status Bar").strong());
+                            let d = self.state.settings.display.clone();
+                            for (label, on, set) in [
+                                ("Sum", d.status_sum, 0),
+                                ("Average", d.status_average, 1),
+                                ("Count", d.status_count, 2),
+                                ("Minimum and Maximum", d.status_min_max, 3),
+                            ] {
+                                if ribbon::menu_row(ui, pal, Icon::Blank, label, "", true, Some(on)).clicked() {
+                                    self.update_settings(|s| match set {
+                                        0 => s.display.status_sum = !on,
+                                        1 => s.display.status_average = !on,
+                                        2 => s.display.status_count = !on,
+                                        _ => s.display.status_min_max = !on,
+                                    });
+                                }
+                            }
+                        });
                     });
                 });
             });
+    }
+
+    /// Excel's zoom slider: 25%–100% on the left half, 100%–400% on the right.
+    fn zoom_slider(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(110.0, 20.0), Sense::click_and_drag());
+        let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width() - 10.0, 2.0));
+        let to_t = |z: f32| if z <= 1.0 { (z - ZOOM_RANGE.0) / (1.0 - ZOOM_RANGE.0) * 0.5 } else { 0.5 + (z - 1.0) / (ZOOM_RANGE.1 - 1.0) * 0.5 };
+        let to_z = |t: f32| if t <= 0.5 { ZOOM_RANGE.0 + t / 0.5 * (1.0 - ZOOM_RANGE.0) } else { 1.0 + (t - 0.5) / 0.5 * (ZOOM_RANGE.1 - 1.0) };
+        if (resp.dragged() || resp.clicked())
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            let t = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
+            // Snap to 100% near the middle.
+            let z = if (t - 0.5).abs() < 0.03 { 1.0 } else { (to_z(t) * 20.0).round() / 20.0 };
+            self.zoom = z.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1);
+        }
+        let p = ui.painter();
+        p.rect_filled(track, 0.0, pal.chrome_subtle.gamma_multiply(0.6));
+        p.line_segment([Pos2::new(track.center().x, track.top() - 4.0), Pos2::new(track.center().x, track.bottom() + 4.0)], Stroke::new(1.0, pal.chrome_subtle));
+        let x = track.left() + to_t(self.zoom) * track.width();
+        let knob = Rect::from_center_size(Pos2::new(x, track.center().y), Vec2::new(4.0, 12.0));
+        p.rect_filled(knob, CornerRadius::same(1), if resp.hovered() || resp.dragged() { pal.accent } else { pal.chrome_text });
+        resp.on_hover_text("Zoom (Ctrl + mouse wheel works too)");
     }
 
     // ------------------------------------------------------------- dialogs
@@ -2489,7 +1703,7 @@ impl PotatoApp {
     fn render_dialogs(&mut self, ctx: &egui::Context, pal: &Palette) {
         self.render_data_windows(ctx, pal);
         self.render_review_windows(ctx, pal);
-        if let Some(action) = self.confirm {
+        if let Some(action) = self.confirm.clone() {
             let mut choice: Option<bool> = None; // Some(true) save, Some(false) discard
             let mut cancel = false;
             let modal = egui::Modal::new(Id::unique("confirm_unsaved")).show(ctx, |ui| {
@@ -2576,6 +1790,7 @@ impl PotatoApp {
             FileMode::Open => ("Open", "xlsx, xlsm, xls, xlsb, ods, csv, tsv, txt or json"),
             FileMode::SaveAs => ("Save", "xlsx or ods keep every sheet · csv or tsv keep the current sheet · json keeps values"),
             FileMode::ExportValues => ("Export", "csv, tsv, xlsx, ods or json: results instead of formulas"),
+            FileMode::Picture => ("Insert", "png, jpg, gif or bmp"),
         };
         let mut submit = false;
         let mut cancel = false;
@@ -2598,7 +1813,7 @@ impl PotatoApp {
             egui::Frame::new().stroke(Stroke::new(1.0, pal.border)).fill(pal.cell_bg).inner_margin(4).show(ui, |ui| {
                 egui::ScrollArea::vertical().max_height(260.0).min_scrolled_height(260.0).auto_shrink([false, false]).show(ui, |ui| {
                     if dialog.entries.is_empty() {
-                        ui.label(RichText::new("No folders or spreadsheet files here").color(pal.header_text));
+                        ui.label(RichText::new("No folders or files of this kind here").color(pal.header_text));
                     }
                     for (name, is_dir) in &dialog.entries {
                         let selected = !is_dir && *name == dialog.name;
@@ -2621,9 +1836,9 @@ impl PotatoApp {
             ui.horizontal(|ui| {
                 ui.label("File name");
                 let resp = ui.add(egui::TextEdit::singleline(&mut dialog.name).desired_width(f32::INFINITY).hint_text(
-                    if mode == FileMode::Open { "pick a file above" } else { "name.xlsx" },
+                    if mode.opens() { "pick a file above" } else { "name.xlsx" },
                 ));
-                if dialog.focus && mode != FileMode::Open {
+                if dialog.focus && !mode.opens() {
                     resp.request_focus();
                 }
                 dialog.focus = false;
@@ -2632,7 +1847,7 @@ impl PotatoApp {
                 }
             });
             ui.label(RichText::new(hint).small().color(pal.header_text));
-            if mode != FileMode::Open && dialog.dir.join(dialog.name.trim()).is_file() {
+            if !mode.opens() && dialog.dir.join(dialog.name.trim()).is_file() {
                 ui.label(RichText::new("A file with this name is already here: saving replaces it").small().color(pal.error_text));
             }
             if let Some(err) = &dialog.error {
@@ -2665,17 +1880,17 @@ impl PotatoApp {
             let name = dialog.name.trim();
             let path = if Path::new(name).is_absolute() { PathBuf::from(name) } else { dialog.dir.join(name) };
             if name.is_empty() {
-                dialog.error = Some(if mode == FileMode::Open { "Pick a file first".into() } else { "Type a file name".into() });
+                dialog.error = Some(if mode.opens() { "Pick a file first".into() } else { "Type a file name".into() });
             } else if path.is_dir() {
                 // A folder typed or picked: open it.
                 if let Err(e) = dialog.go_to(&path) {
                     dialog.error = Some(e);
                 }
                 dialog.name.clear();
-            } else if mode == FileMode::Open && !path.is_file() {
+            } else if mode.opens() && !path.is_file() {
                 dialog.error = Some(format!("There is no file '{}' here", name));
             } else {
-                let then = dialog.then;
+                let then = dialog.then.take();
                 self.file_dialog = None;
                 self.use_chosen_file(mode, path, then, ctx);
             }
@@ -2848,30 +2063,91 @@ impl eframe::App for PotatoApp {
 
         if !self.modal_open() {
             self.handle_global_shortcuts(&ctx);
-            self.handle_edit_keys(&ctx);
-            self.handle_grid_keys(&ctx);
+            if self.backstage.is_none() {
+                self.handle_grid_shortcuts(&ctx);
+                self.handle_edit_keys(&ctx);
+                self.handle_grid_keys(&ctx);
+            }
         }
 
-        egui::Panel::top("top_chrome").frame(egui::Frame::new().fill(pal.toolbar_bg)).show(ui, |ui| {
-            self.render_title_bar(ui, &pal);
-            self.render_ribbon(ui, &pal);
-            self.render_formula_bar(ui, &pal);
-        });
-        egui::Panel::bottom("bottom_chrome").frame(egui::Frame::new().fill(pal.tab_bar_bg)).show(ui, |ui| {
-            self.render_sheet_tabs(ui, &pal);
-            self.render_status_bar(ui, &pal);
-        });
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(pal.cell_bg))
-            .show(ui, |ui| {
-                self.render_grid(ui, &pal);
+        egui::Panel::top("title_bar")
+            .frame(egui::Frame::new().fill(pal.brand))
+            .exact_size(TITLE_H)
+            .resizable(false)
+            .show_separator_line(false)
+            .show(ui, |ui| self.render_title_bar(ui, &pal));
+        if self.backstage.is_some() {
+            self.render_backstage(&ctx, ui, &pal);
+        } else {
+            egui::Panel::top("top_chrome").frame(egui::Frame::new().fill(pal.chrome_bg)).show_separator_line(false).show(ui, |ui| {
+                self.render_ribbon(ui, &pal);
+                if self.show_formula_bar {
+                    self.render_formula_bar(ui, &pal);
+                }
             });
+            egui::Panel::bottom("bottom_chrome").frame(egui::Frame::new().fill(pal.tab_bar_bg)).show_separator_line(false).show(ui, |ui| {
+                self.render_sheet_tabs(ui, &pal);
+                self.render_status_bar(ui, &pal);
+            });
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(pal.cell_bg))
+                .show(ui, |ui| {
+                    self.render_grid(ui, &pal);
+                });
+        }
 
         self.render_dialogs(&ctx, &pal);
+        self.render_extra(&ctx, &pal);
+        self.render_delete_confirm(&ctx, &pal);
         if let Some(dialog) = self.settings_dialog.as_mut()
             && settings_dialog::show(dialog, &mut self.state, &ctx, &pal)
         {
             self.settings_dialog = None;
+        }
+        self.window_edges(&ctx, &pal);
+    }
+}
+
+impl PotatoApp {
+    /// "Delete this sheet?" (it cannot be undone, as in Excel).
+    fn render_delete_confirm(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let Some(name) = self.confirm_delete.clone() else { return };
+        let mut answer = None;
+        let modal = egui::Modal::new(Id::unique("confirm_delete_sheet")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading("Delete sheet");
+            ui.add_space(4.0);
+            let cells = self.state.workbook.get_sheet(&name).map_or(0, |s| s.cell_count());
+            if cells > 0 {
+                ui.label(format!("'{}' holds {} cells with data. Deleting it can't be undone.", name, cells));
+            } else {
+                ui.label(format!("Delete the empty sheet '{}'? This can't be undone.", name));
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let del = egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(Color32::from_rgb(196, 43, 28));
+                if ui.add(del).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if modal.should_close() {
+            answer = Some(false);
+        }
+        let _ = pal;
+        match answer {
+            Some(true) => {
+                self.confirm_delete = None;
+                match self.state.delete_sheet(&name) {
+                    Ok(()) => self.picture_sel = None,
+                    Err(e) => self.state.status_message = e,
+                }
+            }
+            Some(false) => self.confirm_delete = None,
+            None => {}
         }
     }
 }
@@ -2901,16 +2177,27 @@ impl PotatoApp {
 fn main() -> eframe::Result<()> {
     let file = std::env::args().nth(1).map(PathBuf::from);
     let state = AppState::startup(file.as_deref());
+    let mut app = PotatoApp::new(state);
+    app.recent = Recent::load(app.state.settings_path());
+    if let Some(path) = app.state.file_path.clone() {
+        app.recent.add(&path);
+    }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("PotatoSheet")
-        .with_inner_size([1180.0, 760.0])
-        .with_min_inner_size([640.0, 400.0]);
+        .with_inner_size([1280.0, 820.0])
+        .with_min_inner_size([720.0, 460.0]);
+    viewport = match app.frame {
+        // Our green title bar runs under the window's own buttons.
+        titlebar::Frame::MacUnified => viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false),
+        titlebar::Frame::Custom => viewport.with_decorations(false),
+        titlebar::Frame::Native => viewport,
+    };
     if let Ok(icon) = eframe::icon_data::from_png_bytes(LOGO_PNG_BYTES) {
         viewport = viewport.with_icon(icon);
     }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("PotatoSheet", options, Box::new(|_cc| Ok(Box::new(PotatoApp::new(state)))))
+    eframe::run_native("PotatoSheet", options, Box::new(|_cc| Ok(Box::new(app))))
 }
 
 /// A `TextEdit` layouter that shows right-to-left text (Arabic, Hebrew) in
@@ -2922,4 +2209,17 @@ fn bidi_layouter(font: FontId) -> impl FnMut(&egui::Ui, &dyn egui::TextBuffer, f
         job.keep_trailing_whitespace = true;
         ui.fonts_mut(|f| f.layout_job(job))
     }
+}
+
+/// Consume a key press with exactly these modifiers. (egui's own
+/// `consume_key` also accepts extra Shift or Alt, so plain F2 would
+/// swallow Shift+F2.)
+fn take_key(i: &mut egui::InputState, mods: Modifiers, key: Key) -> bool {
+    let mut hit = false;
+    i.events.retain(|e| {
+        let m = matches!(e, Event::Key { key: k, modifiers: em, pressed: true, .. } if *k == key && em.matches_exact(mods));
+        hit |= m;
+        !m
+    });
+    hit
 }

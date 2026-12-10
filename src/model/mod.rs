@@ -4,6 +4,7 @@
 pub mod address;
 pub mod cell;
 pub mod deps;
+pub mod layout;
 pub mod names;
 pub mod protection;
 pub mod rules;
@@ -12,6 +13,7 @@ pub mod workbook;
 
 pub use address::{cell_name, col_label, MAX_COL, MAX_ROW};
 pub use cell::{CellInput, Formula, ParseRules};
+pub use layout::{CellFormat, FmtKey, Picture, SheetLayout};
 pub use names::{validate_name, NameInfo, TableInfo};
 pub use sheet::{Sheet, Visibility};
 pub use workbook::Workbook;

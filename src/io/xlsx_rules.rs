@@ -2,7 +2,7 @@
 //! xlsx files (and, through `xlsx_review`, notes and protection). The spreadsheet library used for reading does not expose
 //! these parts, so they are read here straight from the archive.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -20,6 +20,8 @@ use crate::model::rules::{
 use crate::model::protection::{SheetProtection, WorkbookProtection};
 use crate::model::rules::Note;
 use crate::model::Workbook;
+use super::xlsx_layout::{place_pictures, read_drawing, read_styles, read_theme, SheetRead};
+use crate::model::layout::{CellFormat, Picture, SheetLayout};
 use super::xlsx_review::{read_cell_xfs, read_comments, read_sheet_protection, read_workbook_protection, CellLocks};
 
 // =================================================================== writing
@@ -536,7 +538,13 @@ fn read_custom(op: Option<&str>, val: &str) -> (FilterOp, String) {
 }
 
 /// Rules of one worksheet part.
-fn read_sheet(src: &str, dxfs: &[CellStyle], xfs: &[(bool, bool)], notes: &mut BTreeSet<String>) -> (SheetRules, Option<SheetProtection>) {
+fn read_sheet(
+    src: &str,
+    dxfs: &[CellStyle],
+    xfs: &[(bool, bool)],
+    notes: &mut BTreeSet<String>,
+    layout: &mut SheetRead,
+) -> (SheetRules, Option<SheetProtection>) {
     let mut rules = SheetRules::default();
     let mut protection = None;
     let mut locks = CellLocks::default();
@@ -586,12 +594,17 @@ fn read_sheet(src: &str, dxfs: &[CellStyle], xfs: &[(bool, bool)], notes: &mut B
         };
         match name.as_str() {
             "sheetData" | "cols" | "sheetViews" => {}
-            "col" => locks.element(&name, &attrs, xfs, None),
+            "sheetFormatPr" | "mergeCell" | "pane" | "drawing" => layout.element(&name, &attrs, None),
+            "col" => {
+                locks.element(&name, &attrs, xfs, None);
+                layout.element(&name, &attrs, None);
+            }
             "sheetProtection" => protection = read_sheet_protection(&attrs),
             "protectedRange" => locks.protected_range(&attrs),
             "row" => {
                 current_row = get(&attrs, "r").and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0).map(|n| n - 1);
                 locks.element(&name, &attrs, xfs, current_row);
+                layout.element(&name, &attrs, current_row);
                 if flag(&attrs, "hidden", false)
                     && let Some(n) = get(&attrs, "r").and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0)
                 {
@@ -601,6 +614,7 @@ fn read_sheet(src: &str, dxfs: &[CellStyle], xfs: &[(bool, bool)], notes: &mut B
             // Cells: only their lock state is read here, and skipping is faster.
             "c" => {
                 locks.element(&name, &attrs, xfs, current_row);
+                layout.element(&name, &attrs, current_row);
                 r.skip_element();
             }
             "extLst" => r.skip_element(),
@@ -745,6 +759,10 @@ pub(crate) type Notes = Vec<String>;
 pub(crate) struct Extras {
     /// Rules and protection of each sheet that has any.
     pub sheets: Vec<(String, SheetRules, Option<SheetProtection>)>,
+    /// The look of each `<cellXfs>` entry.
+    pub xf_formats: Vec<CellFormat>,
+    /// Layout and cell formats (as xf indexes) of every sheet.
+    pub layouts: Vec<(String, SheetRead)>,
     pub structure: Option<WorkbookProtection>,
     pub notes: Notes,
 }
@@ -767,8 +785,10 @@ pub(crate) fn read(path: &Path) -> Result<Extras, String> {
     let styles = zip.read_text("xl/styles.xml")?.unwrap_or_default();
     let dxfs = read_dxfs(&styles);
     let xfs = read_cell_xfs(&styles);
+    let theme_part = targets.values().find(|t| t.contains("theme/")).cloned().unwrap_or_else(|| "xl/theme/theme1.xml".to_string());
+    let theme = read_theme(&zip.read_text(&theme_part)?.unwrap_or_default());
     let mut notes = BTreeSet::new();
-    let mut out = Extras::default();
+    let mut out = Extras { xf_formats: read_styles(&styles, &theme), ..Extras::default() };
     for ev in Reader::new(&book) {
         let Event::Start { name, attrs } = ev else { continue };
         if name == "workbookProtection" {
@@ -782,14 +802,62 @@ pub(crate) fn read(path: &Path) -> Result<Extras, String> {
             continue;
         };
         let Some(src) = zip.read_text(part)? else { continue };
-        let (mut rules, protection) = read_sheet(&src, &dxfs, &xfs, &mut notes);
+        let mut layout = SheetRead::default();
+        let (mut rules, protection) = read_sheet(&src, &dxfs, &xfs, &mut notes, &mut layout);
+        drop(src);
         rules.notes = sheet_comments(&zip, part)?;
+        if let Some(rid) = layout.drawing.take() {
+            let (pictures, skipped) = sheet_pictures(&zip, part, &rid, &layout.layout)?;
+            layout.layout.pictures = pictures;
+            if skipped > 0 {
+                notes.insert("Charts and shapes were not kept (pictures were)".into());
+            }
+        }
+        out.layouts.push((sheet.to_string(), layout));
         if !rules.is_empty() || protection.is_some() {
             out.sheets.push((sheet.to_string(), rules, protection));
         }
     }
     out.notes = notes.into_iter().collect();
     Ok(out)
+}
+
+/// Relationship targets of a part, by id.
+fn part_rels(zip: &ZipReader, part: &str) -> Result<BTreeMap<String, String>, String> {
+    let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
+    let Some(rels) = zip.read_text(&format!("{}/_rels/{}.rels", dir, file))? else { return Ok(BTreeMap::new()) };
+    let mut out = BTreeMap::new();
+    for ev in Reader::new(&rels) {
+        if let Event::Start { name, attrs } = ev
+            && name == "Relationship"
+            && let (Some(id), Some(target)) = (get(&attrs, "Id"), get(&attrs, "Target"))
+            && get(&attrs, "TargetMode") != Some("External")
+        {
+            out.insert(id.to_string(), resolve(dir, target));
+        }
+    }
+    Ok(out)
+}
+
+/// The pictures of the drawing `rid` of the worksheet at `part`, and how
+/// many charts or shapes it also held.
+fn sheet_pictures(zip: &ZipReader, part: &str, rid: &str, layout: &SheetLayout) -> Result<(Vec<Picture>, usize), String> {
+    let Some(drawing) = part_rels(zip, part)?.remove(rid) else { return Ok((Vec::new(), 0)) };
+    let Some(src) = zip.read_text(&drawing)? else { return Ok((Vec::new(), 0)) };
+    let (found, skipped) = read_drawing(&src);
+    let rels = part_rels(zip, &drawing)?;
+    let mut media = HashMap::new();
+    for p in &found {
+        if media.contains_key(&p.embed) {
+            continue;
+        }
+        if let Some(target) = rels.get(&p.embed)
+            && let Some(bytes) = zip.read(target)?
+        {
+            media.insert(p.embed.clone(), bytes);
+        }
+    }
+    Ok((place_pictures(found, &media, layout), skipped))
 }
 
 /// The notes of the worksheet stored at `part`, found through its
@@ -832,7 +900,7 @@ mod tests {
         let dxfs = read_dxfs(styles);
         assert_eq!(dxfs, vec![CellStyle { fill: Some([0xFF, 0xC7, 0xCE]), text: Some([0x9C, 0, 6]), bold: true, ..CellStyle::default() }]);
         let mut notes = BTreeSet::new();
-        let (rules, _) = read_sheet(sheet, &dxfs, &[], &mut notes);
+        let (rules, _) = read_sheet(sheet, &dxfs, &[], &mut notes, &mut SheetRead::default());
         assert_eq!(rules.filtered_rows, [2].into());
         assert_eq!(rules.hidden_rows, [8].into());
         let f = rules.filter.unwrap();

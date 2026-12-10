@@ -268,6 +268,17 @@ pub(crate) fn load(path: &Path) -> Result<(Workbook, Vec<String>), String> {
                     }
                 }
                 wb.set_structure_lock(extras.structure);
+                // Cell formats, widths, heights, merged cells, panes, pictures.
+                for (name, mut read) in extras.layouts {
+                    if !wb.has_sheet(&name) {
+                        continue;
+                    }
+                    let formats = read.finish(&extras.xf_formats, wb.styles_mut());
+                    let layout = std::mem::take(&mut read.layout);
+                    if let Err(e) = wb.set_sheet_formats(&name, formats).and_then(|()| wb.set_layout(&name, layout)) {
+                        notes.push(format!("Formatting of '{}' was not kept: {}", name, e));
+                    }
+                }
                 notes.extend(extras.notes);
             }
             Err(e) => notes.push(format!("Filters, validation, notes and protection were not read: {}", e)),

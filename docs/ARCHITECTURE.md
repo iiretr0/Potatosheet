@@ -257,8 +257,9 @@ ods, csv, tsv and json keep cell contents only; rules are not saved there.
 
 ### Known limits (phase 3)
 
-* Rules do not move when rows or columns are inserted or deleted (there is
-  no insert/delete yet).
+* When rows or columns are inserted or deleted, rule ranges move with
+  them, but formulas inside validation and conditional-format rules are
+  not rewritten.
 * A validation list can be typed items or any formula giving a range
   (other sheets and names included). Some older Excel files keep
   cross-sheet lists in an `extLst` extension, which is not read.
@@ -341,8 +342,8 @@ an ods says so.
   unprotected here.
 * Ranges in Excel's *Allow Edit Ranges* that have their own password stay
   locked.
-* Notes do not move when rows are sorted or when rows or columns are
-  inserted or deleted (there is no insert/delete yet).
+* Notes do not move when rows are sorted. They do move when rows or
+  columns are inserted or deleted.
 * Threaded comments (Excel 365's discussion threads) are not read; their
   plain-note fallback is.
 * Pivot definitions and per-session state (trace arrows, comparisons) are

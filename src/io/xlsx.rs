@@ -4,8 +4,9 @@
 //! (with their last results, so other programs show numbers straight away),
 //! defined names with their scope, tables, AutoFilters, hidden rows, data
 //! validation, conditional formatting, notes, protection and locked or
-//! hidden cells. Not kept yet: cell formatting,
-//! column widths, charts and macros.
+//! hidden cells, cell formatting (number formats, fonts, fills, borders,
+//! alignment), column widths, row heights, merged cells, frozen panes and
+//! pictures. Not kept: charts and macros.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -15,6 +16,7 @@ use crate::formula::dialect::excel_file_function;
 use crate::formula::parser::parse_formula;
 use crate::formula::value::{ErrorKind, Value};
 use crate::io::xml;
+use crate::io::xlsx_layout::{self, XfTable};
 use crate::io::xlsx_review;
 use crate::io::xlsx_rules::{self, Dxfs};
 use crate::io::zip::ZipWriter;
@@ -186,6 +188,10 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
     let mut dxfs = Dxfs::default();
     let mut filter_names = Vec::new();
     let mut comment_parts = Vec::new();
+    let mut xfs = XfTable::new();
+    let mut drawing_parts: Vec<usize> = Vec::new();
+    let mut image_kinds: Vec<&'static str> = Vec::new();
+    let mut image_no = 1usize;
 
     for (i, name) in sheets.iter().enumerate() {
         let sheet = wb.get_sheet(name).expect("listed sheet exists");
@@ -205,34 +211,74 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
         let extent = wb.used_extent(name);
         let dim = extent.map(|(c, r)| range_ref(&Bounds { c0: 0, r0: 0, c1: c, r1: r })).unwrap_or_else(|| "A1".into());
         let _ = write!(out, "<dimension ref=\"{}\"/>", dim);
-        let selected = if name.eq_ignore_ascii_case(active) { " tabSelected=\"1\"" } else { "" };
-        let _ = write!(out, "<sheetViews><sheetView workbookViewId=\"0\"{}/></sheetViews>", selected);
+        let selected = name.eq_ignore_ascii_case(active);
+        let layout = sheet.layout();
+        let formats = sheet.formats();
+        out.push_str(&xlsx_layout::sheet_views_xml(layout, selected));
+        out.push_str(&xlsx_layout::cols_xml(layout, formats, &mut |style| xfs.id(style, 0)));
         out.push_str("<sheetData>");
         let rules = sheet.rules();
         let hidden = rules.all_hidden_rows();
-        let mut hidden_left = hidden.iter().copied().peekable();
-        // Hidden rows without cells still need a <row> to say so.
-        fn empty_hidden_before(out: &mut String, hidden: &mut std::iter::Peekable<impl Iterator<Item = u32>>, limit: u32) {
-            while let Some(r) = hidden.next_if(|&r| r < limit) {
-                let _ = write!(out, "<row r=\"{}\" hidden=\"1\"/>", r + 1);
+        // Every row that needs a <row>: cells with data or a format, hidden
+        // rows, and rows with their own height or format.
+        let filled = match extent {
+            Some((max_c, max_r)) => wb.filled_cells(name, Bounds { c0: 0, r0: 0, c1: max_c, r1: max_r }),
+            None => Vec::new(),
+        };
+        let styled = xlsx_layout::formatted_cells_sorted(formats);
+        let mut cells: Vec<(u32, u32)> = Vec::with_capacity(filled.len() + styled.len());
+        {
+            // Merge two row-major lists without repeats.
+            let (mut a, mut b) = (filled.iter().peekable(), styled.iter().peekable());
+            loop {
+                let next = match (a.peek(), b.peek()) {
+                    (Some(&&x), Some(&&y)) => {
+                        let (kx, ky) = ((x.1, x.0), (y.1, y.0));
+                        if kx < ky {
+                            a.next();
+                            x
+                        } else if ky < kx {
+                            b.next();
+                            y
+                        } else {
+                            a.next();
+                            b.next();
+                            x
+                        }
+                    }
+                    (Some(&&x), None) => {
+                        a.next();
+                        x
+                    }
+                    (None, Some(&&y)) => {
+                        b.next();
+                        y
+                    }
+                    (None, None) => break,
+                };
+                cells.push(next);
             }
         }
-        if let Some((max_c, max_r)) = extent {
-            let mut current_row = None;
-            for (col, row) in wb.filled_cells(name, Bounds { c0: 0, r0: 0, c1: max_c, r1: max_r }) {
-                if current_row != Some(row) {
-                    if current_row.is_some() {
-                        out.push_str("</row>");
-                    }
-                    empty_hidden_before(&mut out, &mut hidden_left, row);
-                    if hidden_left.next_if_eq(&row).is_some() {
-                        let _ = write!(out, "<row r=\"{}\" hidden=\"1\">", row + 1);
-                    } else {
-                        let _ = write!(out, "<row r=\"{}\">", row + 1);
-                    }
-                    current_row = Some(row);
-                }
-                let r = match xlsx_review::cell_xf(rules, col, row) {
+        let mut rows: std::collections::BTreeSet<u32> = cells.iter().map(|&(_, r)| r).collect();
+        rows.extend(hidden.iter().copied());
+        rows.extend(xlsx_layout::rows_with_layout(layout, formats).into_keys());
+        let mut next_cell = 0usize;
+        for row in rows {
+            let mut attrs = xlsx_layout::row_attrs(layout, formats, row, &mut |style| xfs.id(style, 0));
+            if hidden.contains(&row) {
+                attrs.push_str(" hidden=\"1\"");
+            }
+            let start = next_cell;
+            while next_cell < cells.len() && cells[next_cell].1 == row {
+                next_cell += 1;
+            }
+            if start == next_cell {
+                let _ = write!(out, "<row r=\"{}\"{}/>", row + 1, attrs);
+                continue;
+            }
+            let _ = write!(out, "<row r=\"{}\"{}>", row + 1, attrs);
+            for &(col, row) in &cells[start..next_cell] {
+                let r = match xfs.id(formats.at(col, row), xlsx_review::cell_xf(rules, col, row)) {
                     0 => cell_name(col, row),
                     xf => format!("{}\" s=\"{}", cell_name(col, row), xf),
                 };
@@ -258,17 +304,19 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
                         // A formula that does not parse is kept as its text.
                         None => value_cell(&mut out, &r, None, &Value::Text(format!("={}", f.source())), &mut strings),
                     },
+                    // A formatted cell without data is written empty.
+                    _ if value == Value::Empty => {
+                        let _ = write!(out, "<c r=\"{}\"/>", r);
+                    }
                     _ => value_cell(&mut out, &r, None, &value, &mut strings),
                 }
             }
-            if current_row.is_some() {
-                out.push_str("</row>");
-            }
+            out.push_str("</row>");
         }
-        empty_hidden_before(&mut out, &mut hidden_left, u32::MAX);
         out.push_str("</sheetData>");
         out.push_str(&xlsx_review::sheet_protection_xml(sheet.protection(), rules));
         out.push_str(&xlsx_rules::auto_filter_xml(rules));
+        out.push_str(&xlsx_layout::merges_xml(layout));
         out.push_str(&xlsx_rules::cond_format_xml(wb, name, rules, &mut dxfs));
         out.push_str(&xlsx_rules::validation_xml(wb, name, rules));
         filter_names.extend(xlsx_rules::filter_database_name(name, i, rules));
@@ -312,6 +360,27 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
             zip_later(&mut sheet_parts, format!("xl/comments{}.xml", i + 1), format!("{}{}", XML_DECL, xlsx_review::comments_xml(&rules.notes)));
             zip_later(&mut sheet_parts, format!("xl/drawings/vmlDrawing{}.vml", i + 1), xlsx_review::vml_xml(&rules.notes, i + 1));
         }
+        if !layout.pictures.is_empty() {
+            let rid = format!("rId{}", sheet_tables.len() + 3);
+            let _ = write!(rels, "<Relationship Id=\"{}\" Type=\"{}/drawing\" Target=\"../drawings/drawing{}.xml\"/>", rid, REL_NS, i + 1);
+            // <drawing> comes before <legacyDrawing> and <tableParts>.
+            let drawing = format!("<drawing r:id=\"{}\"/>", rid);
+            match out.find("<legacyDrawing").or_else(|| out.find("<tableParts")) {
+                Some(at) => out.insert_str(at, &drawing),
+                None => out.push_str(&drawing),
+            }
+            let (xml, drels) = xlsx_layout::drawing_xml(&layout.pictures, image_no);
+            for p in &layout.pictures {
+                zip.add(&format!("xl/media/image{}.{}", image_no, p.kind.extension()), &p.data)?;
+                image_no += 1;
+                if !image_kinds.contains(&p.kind.extension()) {
+                    image_kinds.push(p.kind.extension());
+                }
+            }
+            zip_later(&mut sheet_parts, format!("xl/drawings/drawing{}.xml", i + 1), xml);
+            zip_later(&mut sheet_parts, format!("xl/drawings/_rels/drawing{}.xml.rels", i + 1), drels);
+            drawing_parts.push(i + 1);
+        }
         out.push_str("</worksheet>");
         zip_later(&mut sheet_parts, format!("xl/worksheets/sheet{}.xml", i + 1), out);
         if !rels.is_empty() {
@@ -343,6 +412,22 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
         let _ = write!(
             types,
             "<Override PartName=\"/xl/worksheets/sheet{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>",
+            i
+        );
+    }
+    for ext in &image_kinds {
+        let mime = match *ext {
+            "png" => "image/png",
+            "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            _ => "image/bmp",
+        };
+        let _ = write!(types, "<Default Extension=\"{}\" ContentType=\"{}\"/>", ext, mime);
+    }
+    for i in &drawing_parts {
+        let _ = write!(
+            types,
+            "<Override PartName=\"/xl/drawings/drawing{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawing+xml\"/>",
             i
         );
     }
@@ -441,17 +526,7 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
     wb_rels.push_str("</Relationships>");
     zip.add("xl/_rels/workbook.xml.rels", wb_rels.as_bytes())?;
 
-    let styles = format!(
-        "{}<styleSheet xmlns=\"{}\"><fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>\
-         <fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills>\
-         <borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>\
-         <cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>\
-         {}<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>{}</styleSheet>",
-        XML_DECL,
-        MAIN_NS,
-        xlsx_review::CELL_XFS,
-        dxfs.xml()
-    );
+    let styles = xfs.xml(wb.styles(), &dxfs.xml());
     zip.add("xl/styles.xml", styles.as_bytes())?;
     for (path, content) in sheet_parts {
         zip.add(&path, content.as_bytes())?;

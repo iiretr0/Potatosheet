@@ -25,11 +25,11 @@ pub mod ods;
 pub mod spreadsheet;
 pub mod text;
 pub mod xlsx;
+mod xlsx_layout;
 mod xlsx_review;
 mod xlsx_rules;
 mod xml;
 mod zip;
-mod inflate;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ExportMode {
@@ -467,6 +467,14 @@ mod tests {
     use crate::formula::value::ErrorKind;
     use crate::model::Visibility;
 
+    /// Every part of a zip file (xlsx, ods) as one text, for searching.
+    /// Text files come back as they are.
+    fn unzipped(path: &std::path::Path) -> String {
+        let bytes = fs::read(path).unwrap();
+        let Ok(zip) = zip::ZipReader::new(&bytes) else { return String::from_utf8_lossy(&bytes).into_owned() };
+        zip.names().map(|n| zip.read_text(n).unwrap().unwrap_or_default()).collect::<Vec<_>>().join("\n")
+    }
+
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("potatosheet_io_{}_{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -548,14 +556,78 @@ mod tests {
     }
 
     #[test]
+    fn formatting_and_layout_round_trip_through_xlsx() {
+        use crate::model::layout::{Borders, Edge, FmtKey, HAlign, LineStyle};
+        use crate::model::{CellFormat, Picture};
+        let dir = scratch("xlsx_look");
+        let mut wb = Workbook::new();
+        wb.set_cell("Sheet1", 0, 0, CellInput::Number(45366.0)).unwrap();
+        wb.set_cell("Sheet1", 1, 0, CellInput::Number(0.256)).unwrap();
+        wb.set_cell_text("Sheet1", 0, 2, "Title").unwrap();
+        let date = wb.intern_style(CellFormat { num_fmt: Some("yyyy-mm-dd".into()), ..CellFormat::default() });
+        let pct = wb.intern_style(CellFormat {
+            num_fmt: Some("0.0%".into()),
+            bold: true,
+            italic: true,
+            color: Some([192, 0, 0]),
+            fill: Some([255, 242, 204]),
+            font_size: Some(140),
+            font_name: Some("Arial".into()),
+            ..CellFormat::default()
+        });
+        let boxed = wb.intern_style(CellFormat {
+            borders: Borders { top: Edge::THIN, bottom: Edge { style: LineStyle::Thick, color: Some([0, 0, 255]) }, ..Borders::default() },
+            h_align: HAlign::Center,
+            wrap: true,
+            ..CellFormat::default()
+        });
+        let column = wb.intern_style(CellFormat { num_fmt: Some("#,##0.00".into()), ..CellFormat::default() });
+        wb.set_formats(
+            "Sheet1",
+            &[(FmtKey::Cell(0, 0), date), (FmtKey::Cell(1, 0), pct), (FmtKey::Cell(4, 4), boxed), (FmtKey::Col(3), column), (FmtKey::Row(9), boxed)],
+        )
+        .unwrap();
+        let png = {
+            let mut v = vec![0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+            v.extend_from_slice(&64u32.to_be_bytes());
+            v.extend_from_slice(&48u32.to_be_bytes());
+            v.extend_from_slice(&[8, 6, 0, 0, 0]);
+            v
+        };
+        let mut layout = crate::model::SheetLayout::default();
+        layout.col_widths.insert(0, 120.0);
+        layout.col_widths.insert(5, 0.0);
+        layout.row_heights.insert(2, 40.0);
+        layout.merges.push(Bounds { c0: 0, r0: 2, c1: 3, r1: 2 });
+        layout.freeze = Some((1, 1));
+        let mut pic = Picture::from_bytes("Logo", png, (2, 3), 500.0).unwrap();
+        pic.offset = (5.0, 2.0);
+        layout.pictures.push(pic);
+        wb.set_layout("Sheet1", layout.clone()).unwrap();
+
+        let path = dir.join("look.xlsx");
+        save(&wb, "Sheet1", &path, ExportMode::Raw).unwrap();
+        let back = load(&path, &ParseRules::default()).unwrap();
+        assert!(back.notes.is_empty(), "{:?}", back.notes);
+        let back = back.workbook;
+        assert_eq!(back.value("Sheet1", 0, 0), Value::Number(45366.0), "dates stay numbers");
+        assert_eq!(back.format_at("Sheet1", 0, 0).num_fmt.as_deref(), Some("yyyy-mm-dd"));
+        assert_eq!(back.format_at("Sheet1", 1, 0), wb.styles().get(pct));
+        assert_eq!(back.format_at("Sheet1", 4, 4), wb.styles().get(boxed), "formatted empty cell");
+        assert_eq!(back.format_at("Sheet1", 3, 500).num_fmt.as_deref(), Some("#,##0.00"), "column format");
+        assert_eq!(back.format_at("Sheet1", 7, 9), wb.styles().get(boxed), "row format");
+        assert_eq!(back.layout("Sheet1"), Some(&layout));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn xlsx_round_trip_through_calamine() {
         let dir = scratch("xlsx");
         let original = showcase();
         let path = dir.join("book.xlsx");
         let saved = save(&original, "Sheet1", &path, ExportMode::Raw).unwrap();
         assert!(saved.complete);
-        let bytes = fs::read(&path).unwrap();
-        let raw = String::from_utf8_lossy(&bytes);
+        let raw = unzipped(&path);
         assert!(raw.contains("<tabColor rgb=\"FFFF0000\"/>"));
         assert!(raw.contains("_xlfn.CONCAT("), "newer functions carry their prefix");
         assert!(raw.contains("Sales[[#This Row],[Qty]]*2"), "[@Qty] is stored in file form");
@@ -588,7 +660,8 @@ mod tests {
         assert!(saved.notes.iter().any(|n| n.contains("tables")));
         let bytes = fs::read(&path).unwrap();
         assert_eq!(&bytes[30..38], b"mimetype");
-        let raw = String::from_utf8_lossy(&bytes);
+        assert_eq!(&bytes[38..84], b"application/vnd.oasis.opendocument.spreadsheet", "stored, not compressed");
+        let raw = unzipped(&path);
         assert!(raw.contains("table:formula=\"of:=SUM([.B1];2)\""));
         assert!(raw.contains("tableooo:tab-color=\"#FF0000\""));
 
@@ -613,7 +686,7 @@ mod tests {
         let dir = scratch("spill_xlsx");
         let path = dir.join("spill.xlsx");
         save(&spilling_book(), "Sheet1", &path, ExportMode::Raw).unwrap();
-        let raw = String::from_utf8_lossy(&fs::read(&path).unwrap()).to_string();
+        let raw = unzipped(&path);
         assert!(raw.contains("<c r=\"A1\" cm=\"1\"><f t=\"array\" ref=\"A1:B3\">_xlfn.SEQUENCE(3,2)</f>"), "anchor is a dynamic array");
         assert!(raw.contains("XLDAPR"), "metadata part present");
         assert!(raw.contains("<c r=\"B3\"><v>6</v></c>"), "spilled values are stored for other programs");
@@ -675,7 +748,7 @@ mod tests {
         let dir = scratch("rules_xlsx");
         let path = dir.join("rules.xlsx");
         save(&wb, "Sheet1", &path, ExportMode::Raw).unwrap();
-        let raw = String::from_utf8_lossy(&fs::read(&path).unwrap()).to_string();
+        let raw = unzipped(&path);
         assert!(raw.contains("<row r=\"3\" hidden=\"1\">"), "filtered row with cells");
         assert!(raw.contains("<row r=\"10\" hidden=\"1\"/>"), "hidden row without cells");
         assert!(raw.contains("_xlfn.STDEV.S"));
@@ -720,7 +793,7 @@ mod tests {
         let dir = scratch("review_xlsx");
         let path = dir.join("review.xlsx");
         save(&wb, "Sheet1", &path, ExportMode::Raw).unwrap();
-        let raw = String::from_utf8_lossy(&fs::read(&path).unwrap()).to_string();
+        let raw = unzipped(&path);
         assert!(raw.contains("<c r=\"B1\" s=\"1\">"), "unlocked cell format");
         assert!(raw.contains("<c r=\"B2\" s=\"2\">"), "hidden formula format");
         assert!(raw.contains("<legacyDrawing r:id=\"rId3\"/><tableParts"), "drawing before tables");
@@ -744,7 +817,7 @@ mod tests {
         let dir = scratch("spill_ods");
         let path = dir.join("spill.ods");
         save(&spilling_book(), "Sheet1", &path, ExportMode::Raw).unwrap();
-        let raw = String::from_utf8_lossy(&fs::read(&path).unwrap()).to_string();
+        let raw = unzipped(&path);
         assert!(raw.contains("table:number-matrix-columns-spanned=\"2\" table:number-matrix-rows-spanned=\"3\""));
         assert!(raw.contains("SUM([.A1:.B3])"));
         let back = load(&path, &ParseRules::default()).unwrap().workbook;

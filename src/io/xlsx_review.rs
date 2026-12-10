@@ -23,21 +23,13 @@ const UNLOCKED_RANGE: &str = "PotatoSheetUnlocked";
 // =================================================================== writing
 
 /// The cell format (`s`) for a cell: 0 normal, 1 unlocked, 2 hidden
-/// formula, 3 both. See [`CELL_XFS`].
+/// formula, 3 both (combined with the cell's style in `styles.xml`).
 pub(crate) fn cell_xf(rules: &SheetRules, col: u32, row: u32) -> u8 {
     if rules.unlocked.is_empty() && rules.hidden_formulas.is_empty() {
         return 0;
     }
     u8::from(!rules.is_locked(col, row)) | (u8::from(rules.formula_hidden(col, row)) << 1)
 }
-
-/// The `<cellXfs>` matching [`cell_xf`].
-pub(crate) const CELL_XFS: &str = "<cellXfs count=\"4\">\
-    <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>\
-    <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyProtection=\"1\"><protection locked=\"0\"/></xf>\
-    <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyProtection=\"1\"><protection hidden=\"1\"/></xf>\
-    <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyProtection=\"1\"><protection locked=\"0\" hidden=\"1\"/></xf>\
-    </cellXfs>";
 
 /// Password attributes, with `prefix` (`workbook` for workbook protection).
 fn password_attrs(out: &mut String, hash: &PasswordHash, prefix: &str) {

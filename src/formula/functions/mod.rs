@@ -115,6 +115,23 @@ pub fn all_names() -> impl Iterator<Item = &'static str> {
     MODULES.iter().flat_map(|(_, names)| names.iter().copied())
 }
 
+/// Built-in function names by category, in Excel's Function Library order
+/// where the categories match.
+pub fn categories() -> [(&'static str, &'static [&'static str]); 10] {
+    [
+        ("Financial", financial::NAMES),
+        ("Logical", logical::NAMES),
+        ("Text", text::NAMES),
+        ("Date & Time", datetime::NAMES),
+        ("Lookup & Reference", lookup::NAMES),
+        ("Math & Trig", math::NAMES),
+        ("Statistical", stats::NAMES),
+        ("Engineering", engineering::NAMES),
+        ("Information", info::NAMES),
+        ("Patterns & Regex", pattern::NAMES),
+    ]
+}
+
 pub(crate) type R<T> = Result<T, ErrorKind>;
 
 /// A function's arguments, evaluated on demand.

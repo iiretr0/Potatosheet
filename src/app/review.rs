@@ -150,6 +150,30 @@ impl AppState {
         Ok(())
     }
 
+    /// Would formatting (`formats`) or a new layout break the sheet's protection?
+    pub(super) fn check_look_change(&self, sheet: &str, formats: bool, layout: Option<&crate::model::SheetLayout>) -> Result<(), String> {
+        let Some(p) = self.workbook.sheet_protection(sheet) else { return Ok(()) };
+        let refused = |what: &str| Err(format!("The sheet is protected: you cannot {} (Review ▸ Unprotect Sheet)", what));
+        if formats && !p.allow.format_cells {
+            return refused("format cells");
+        }
+        let Some(after) = layout else { return Ok(()) };
+        let before = self.workbook.layout(sheet).cloned().unwrap_or_default();
+        if (before.col_widths != after.col_widths || before.default_col_width != after.default_col_width) && !p.allow.format_cells {
+            return refused("change column widths");
+        }
+        if before.merges != after.merges && !p.allow.format_cells {
+            return refused("merge or unmerge cells");
+        }
+        if before.row_heights != after.row_heights && !p.allow.format_rows {
+            return refused("change row heights");
+        }
+        if before.pictures != after.pictures && !p.allow.edit_objects {
+            return refused("insert, move or delete pictures");
+        }
+        Ok(())
+    }
+
     pub(super) fn check_structure(&self) -> Result<(), String> {
         match self.workbook.structure_lock() {
             Some(_) => Err("The workbook's structure is protected: sheets cannot be added, removed, renamed, moved or hidden (Review ▸ Unprotect Workbook)".into()),

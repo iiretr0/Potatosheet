@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use crate::formula::ast::Bounds;
 use crate::model::cell::CellInput;
+use crate::model::layout::{SheetFormats, SheetLayout};
 use crate::model::protection::SheetProtection;
 use crate::model::rules::SheetRules;
 
@@ -35,11 +36,24 @@ pub struct Sheet {
     rules: SheetRules,
     /// Set while the sheet is protected.
     protection: Option<SheetProtection>,
+    /// Cell formats, as ids into the workbook's style table.
+    formats: SheetFormats,
+    /// Column widths, row heights, merged cells, frozen panes, pictures.
+    layout: SheetLayout,
 }
 
 impl Sheet {
     pub(crate) fn new(name: impl Into<String>) -> Self {
-        Sheet { name: name.into(), cells: HashMap::new(), visibility: Visibility::Visible, tab_color: None, rules: SheetRules::default(), protection: None }
+        Sheet {
+            name: name.into(),
+            cells: HashMap::new(),
+            visibility: Visibility::Visible,
+            tab_color: None,
+            rules: SheetRules::default(),
+            protection: None,
+            formats: SheetFormats::default(),
+            layout: SheetLayout::default(),
+        }
     }
 
     pub fn visibility(&self) -> Visibility {
@@ -76,6 +90,22 @@ impl Sheet {
 
     pub(crate) fn set_protection(&mut self, protection: Option<SheetProtection>) {
         self.protection = protection;
+    }
+
+    pub fn formats(&self) -> &SheetFormats {
+        &self.formats
+    }
+
+    pub(crate) fn formats_mut(&mut self) -> &mut SheetFormats {
+        &mut self.formats
+    }
+
+    pub fn layout(&self) -> &SheetLayout {
+        &self.layout
+    }
+
+    pub(crate) fn set_layout(&mut self, layout: SheetLayout) {
+        self.layout = layout;
     }
 
     pub fn row_hidden(&self, row: u32) -> bool {
@@ -144,6 +174,11 @@ impl Sheet {
             self.cells.insert((col, row), input)
         };
         old.unwrap_or_default()
+    }
+
+    /// Every cell, leaving the sheet empty.
+    pub(crate) fn take_cells(&mut self) -> Vec<((u32, u32), CellInput)> {
+        std::mem::take(&mut self.cells).into_iter().collect()
     }
 
     pub(crate) fn formulas_mut(&mut self) -> impl Iterator<Item = (&(u32, u32), &mut CellInput)> {

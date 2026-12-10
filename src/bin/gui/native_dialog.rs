@@ -32,6 +32,13 @@ pub enum Outcome {
 
 /// Extensions the Open window offers.
 pub const OPEN_EXTENSIONS: [&str; 9] = ["xlsx", "xlsm", "xls", "xlsb", "ods", "csv", "tsv", "txt", "json"];
+/// Pictures that can be put on a sheet.
+pub const PICTURE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "bmp", "jfif"];
+
+/// Which files the window offers: a name for them and their extensions.
+pub type Filter = (&'static str, &'static [&'static str]);
+pub const SPREADSHEETS: Filter = ("Spreadsheets", &OPEN_EXTENSIONS);
+pub const PICTURES: Filter = ("Pictures", &PICTURE_EXTENSIONS);
 
 /// A system file window that is open.
 pub struct Picker {
@@ -42,11 +49,11 @@ pub struct Picker {
 impl Picker {
     /// Open the window. `dir` is where it starts; `name` the suggested file
     /// name when saving.
-    pub fn start(kind: Kind, title: &str, dir: &Path, name: &str) -> Picker {
+    pub fn start(kind: Kind, title: &str, dir: &Path, name: &str, filter: Filter) -> Picker {
         let (tx, rx) = mpsc::channel();
         let child = Arc::new(Mutex::new(None));
         let shared = Arc::clone(&child);
-        let commands = commands(kind, title, dir, name);
+        let commands = commands(kind, title, dir, name, filter);
         thread::spawn(move || {
             let _ = tx.send(run(commands, &shared));
         });
@@ -86,14 +93,14 @@ fn tool(command: Command, cancel_codes: &'static [i32], cancel_text: Option<&'st
 }
 
 /// The tools to try, best first.
-fn commands(kind: Kind, title: &str, dir: &Path, name: &str) -> Vec<Tool> {
+fn commands(kind: Kind, title: &str, dir: &Path, name: &str, filter: Filter) -> Vec<Tool> {
     let dir = dir.to_string_lossy().into_owned();
     if cfg!(target_os = "macos") {
         vec![mac(kind, title, &dir, name)]
     } else if cfg!(windows) {
-        vec![windows(kind, title, &dir, name)]
+        vec![windows(kind, title, &dir, name, filter)]
     } else {
-        unix(kind, title, &dir, name)
+        unix(kind, title, &dir, name, filter)
     }
 }
 
@@ -114,16 +121,16 @@ fn mac(kind: Kind, title: &str, dir: &str, name: &str) -> Tool {
     tool(c, &[], Some("(-128)"))
 }
 
-fn windows(kind: Kind, title: &str, dir: &str, name: &str) -> Tool {
+fn windows(kind: Kind, title: &str, dir: &str, name: &str, (label, exts): Filter) -> Tool {
     let (class, extra) = match kind {
         Kind::Open => ("OpenFileDialog", ""),
         Kind::Save => ("SaveFileDialog", "$d.FileName = $env:POTATO_NAME; $d.OverwritePrompt = $true;"),
     };
-    let filter = OPEN_EXTENSIONS.iter().map(|e| format!("*.{}", e)).collect::<Vec<_>>().join(";");
+    let filter = exts.iter().map(|e| format!("*.{}", e)).collect::<Vec<_>>().join(";");
     let script = format!(
         "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; \
          $d = New-Object System.Windows.Forms.{class}; $d.Title = $env:POTATO_TITLE; \
-         $d.InitialDirectory = $env:POTATO_DIR; $d.Filter = 'Spreadsheets|{filter}|All files|*.*'; {extra} \
+         $d.InitialDirectory = $env:POTATO_DIR; $d.Filter = '{label}|{filter}|All files|*.*'; {extra} \
          $owner = New-Object System.Windows.Forms.Form -Property @{{TopMost = $true}}; \
          if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {{ [Console]::Out.Write($d.FileName) }}"
     );
@@ -142,20 +149,20 @@ fn windows(kind: Kind, title: &str, dir: &str, name: &str) -> Tool {
     tool(c, &[], None)
 }
 
-fn unix(kind: Kind, title: &str, dir: &str, name: &str) -> Vec<Tool> {
+fn unix(kind: Kind, title: &str, dir: &str, name: &str, (label, exts): Filter) -> Vec<Tool> {
     let start = Path::new(dir).join(if kind == Kind::Save { name } else { "" });
     // A trailing separator makes zenity open the folder rather than select it.
     let mut start = start.to_string_lossy().into_owned();
     if kind == Kind::Open && !start.ends_with('/') {
         start.push('/');
     }
-    let patterns = OPEN_EXTENSIONS.iter().map(|e| format!("*.{}", e)).collect::<Vec<_>>().join(" ");
+    let patterns = exts.iter().map(|e| format!("*.{}", e)).collect::<Vec<_>>().join(" ");
 
     let mut zenity = Command::new("zenity");
     zenity.arg("--file-selection").arg(format!("--title={}", title)).arg(format!("--filename={}", start));
     match kind {
         Kind::Open => {
-            zenity.arg(format!("--file-filter=Spreadsheets | {}", patterns)).arg("--file-filter=All files | *");
+            zenity.arg(format!("--file-filter={} | {}", label, patterns)).arg("--file-filter=All files | *");
         }
         Kind::Save => {
             zenity.arg("--save").arg("--confirm-overwrite");
@@ -164,7 +171,7 @@ fn unix(kind: Kind, title: &str, dir: &str, name: &str) -> Vec<Tool> {
 
     let mut kdialog = Command::new("kdialog");
     match kind {
-        Kind::Open => kdialog.arg("--getopenfilename").arg(&start).arg(format!("Spreadsheets ({})", patterns)),
+        Kind::Open => kdialog.arg("--getopenfilename").arg(&start).arg(format!("{} ({})", label, patterns)),
         Kind::Save => kdialog.arg("--getsavefilename").arg(&start),
     };
     kdialog.arg("--title").arg(title);

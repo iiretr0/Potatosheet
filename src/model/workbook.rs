@@ -17,9 +17,13 @@ use crate::formula::value::{Array, ErrorKind, Value, MAX_ARRAY_CELLS};
 use crate::model::address::{parse_a1, MAX_COL, MAX_ROW};
 use crate::model::cell::{CellInput, Formula};
 use crate::model::deps::{CellKey, DepGraph, SheetId, Target};
+use crate::model::layout::{CellFormat, FmtKey, SheetFormats, SheetLayout, StyleTable};
 use crate::model::rules::SheetRules;
 use crate::model::names::{unique_columns, validate_name, DefinedName, NameInfo, Table, TableInfo};
 use crate::model::sheet::{Sheet, Visibility};
+
+mod shift;
+pub use shift::Axis;
 
 /// How deep names may refer to other names before it counts as a loop.
 const MAX_NAME_DEPTH: u32 = 16;
@@ -78,6 +82,8 @@ pub struct Workbook {
     generation: u64,
     /// Workbook structure protection.
     structure_lock: Option<crate::model::protection::WorkbookProtection>,
+    /// Every distinct cell format, stored once.
+    styles: StyleTable,
 }
 
 impl Default for Workbook {
@@ -116,6 +122,7 @@ impl Workbook {
             file_cache: RefCell::new(HashMap::new()),
             generation: 0,
             structure_lock: None,
+            styles: StyleTable::default(),
         }
     }
 
@@ -281,6 +288,8 @@ impl Workbook {
         copy.set_tab_color(self.sheets[&src].tab_color());
         copy.set_rules(self.sheets[&src].rules().clone());
         copy.set_protection(self.sheets[&src].protection().cloned());
+        *copy.formats_mut() = self.sheets[&src].formats().clone();
+        copy.set_layout(self.sheets[&src].layout().clone());
         for (&(col, row), input) in self.sheets[&src].iter_cells() {
             copy.put(col, row, input.clone());
         }
@@ -783,6 +792,66 @@ impl Workbook {
         Ok(())
     }
 
+    // ----------------------------------------------------------- formatting
+
+    pub fn styles(&self) -> &StyleTable {
+        &self.styles
+    }
+
+    /// The id of a format, adding it to the style table if new.
+    pub fn intern_style(&mut self, format: CellFormat) -> u32 {
+        self.styles.intern(format)
+    }
+
+    /// The format a cell shows (its own, its row's or its column's).
+    pub fn format_at(&self, sheet: &str, col: u32, row: u32) -> &CellFormat {
+        let id = self.get_sheet(sheet).map_or(0, |s| s.formats().at(col, row));
+        self.styles.get(id)
+    }
+
+    /// Style id a cell shows.
+    pub fn style_id_at(&self, sheet: &str, col: u32, row: u32) -> u32 {
+        self.get_sheet(sheet).map_or(0, |s| s.formats().at(col, row))
+    }
+
+    pub(crate) fn styles_mut(&mut self) -> &mut StyleTable {
+        &mut self.styles
+    }
+
+    /// Replace a sheet's formats (when loading a file).
+    pub(crate) fn set_sheet_formats(&mut self, sheet: &str, formats: SheetFormats) -> Result<(), String> {
+        let (_, s) = self.sheet_mut(sheet)?;
+        *s.formats_mut() = formats;
+        self.generation += 1;
+        Ok(())
+    }
+
+    pub fn sheet_formats(&self, sheet: &str) -> Option<&SheetFormats> {
+        self.get_sheet(sheet).map(|s| s.formats())
+    }
+
+    /// Set the style ids of several cells, columns or rows.
+    pub fn set_formats(&mut self, sheet: &str, changes: &[(FmtKey, u32)]) -> Result<(), String> {
+        let (_, s) = self.sheet_mut(sheet)?;
+        let f = s.formats_mut();
+        for &(key, id) in changes {
+            f.set(key, id);
+        }
+        self.generation += 1;
+        Ok(())
+    }
+
+    pub fn layout(&self, sheet: &str) -> Option<&SheetLayout> {
+        self.get_sheet(sheet).map(|s| s.layout())
+    }
+
+    pub fn set_layout(&mut self, sheet: &str, layout: SheetLayout) -> Result<(), String> {
+        let (_, s) = self.sheet_mut(sheet)?;
+        s.set_layout(layout);
+        self.generation += 1;
+        Ok(())
+    }
+
     /// Is a row hidden (by a filter or by hand)?
     /// Protect a sheet (`Some`) or remove its protection (`None`). Passwords
     /// are checked by the caller.
@@ -812,6 +881,10 @@ impl Workbook {
     /// Changes whenever values or rules may have changed.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
     }
 
     /// Rerun SUBTOTAL/AGGREGATE formulas that read `sheet`, and what follows from them.

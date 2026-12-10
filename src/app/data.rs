@@ -51,7 +51,7 @@ impl AppState {
         current_region(&self.workbook, &self.sheet_name, c0, r0)
     }
 
-    fn selection_bounds(&self) -> Bounds {
+    pub(crate) fn selection_bounds(&self) -> Bounds {
         let ((c0, r0), (c1, r1)) = self.selection();
         Bounds { c0, r0, c1, r1 }
     }

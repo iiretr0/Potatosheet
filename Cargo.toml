@@ -2,10 +2,26 @@
 name = "potatosheet"
 version = "0.1.0"
 edition = "2024"
+description = "A fast, lightweight spreadsheet that opens and saves Excel files, made to run well on old and low-end (\"potato\") computers"
+readme = "README.md"
+repository = "https://github.com/iiretr0/Potatosheet"
+keywords = ["spreadsheet", "excel", "xlsx", "lightweight", "egui"]
 
 [dependencies]
-eframe = "0.37"
+# OpenGL (glow) instead of wgpu: starts faster, uses less memory and runs on
+# old graphics chips that have no Vulkan, Metal or DirectX 12.
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
 calamine = "0.38"
+miniz_oxide = "0.8"
 serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.2.3"
 unicode-bidi = "0.3.18"
+
+# Small, fast release builds for slow machines.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

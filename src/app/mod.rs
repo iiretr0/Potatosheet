@@ -6,6 +6,8 @@
 //! [`AppState`] and render what it exposes.
 
 mod data;
+mod fill;
+mod format;
 mod review;
 
 use std::cell::RefCell;
@@ -19,6 +21,7 @@ use crate::formula::ast::Bounds;
 use crate::io::{self, ExportMode, FileFormat};
 use crate::model::address::parse_a1;
 use crate::model::rules::SheetRules;
+use crate::model::layout::{FmtKey, SheetLayout};
 use crate::model::{validate_name, CellInput, Visibility, Workbook};
 use crate::settings::AppSettings;
 use crate::tools::condfmt::Formatter;
@@ -26,6 +29,8 @@ use crate::tools::pivot::Pivot;
 use crate::tools::validate::Violation;
 
 pub use data::{filter_ticks, PendingEntry};
+pub use fill::FillDir;
+pub use format::{edit_text_for_format, typed_entry, BorderKind};
 pub use review::{DiffView, Evaluation, TraceView};
 
 pub use crate::model::address::{cell_name, col_label, MAX_COL, MAX_ROW};
@@ -101,18 +106,113 @@ struct RuleChange {
     after: SheetRules,
 }
 
+/// A cell's, column's or row's style id before and after a change.
+#[derive(Debug, Clone, PartialEq)]
+struct FormatChange {
+    sheet: String,
+    key: FmtKey,
+    before: u32,
+    after: u32,
+}
+
+/// A sheet's layout (widths, heights, merges, panes, pictures) before and after.
+#[derive(Debug, Clone, PartialEq)]
+struct LayoutChange {
+    sheet: String,
+    before: SheetLayout,
+    after: SheetLayout,
+}
+
+/// Everything one undoable step writes to the current sheet.
+#[derive(Debug, Default)]
+pub(crate) struct Step {
+    pub cells: Vec<(u32, u32, CellInput)>,
+    pub rules: Option<SheetRules>,
+    pub formats: Vec<(FmtKey, u32)>,
+    pub layout: Option<SheetLayout>,
+}
+
+/// The whole workbook as it was on the other side of a step that moved
+/// cells around (inserting or deleting rows and columns). Undo and redo
+/// swap it with the current one.
+#[derive(Clone)]
+struct BookSwap(std::rc::Rc<RefCell<Workbook>>, &'static str);
+
+impl PartialEq for BookSwap {
+    fn eq(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for BookSwap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BookSwap({})", self.1)
+    }
+}
+
+/// How many row and column inserts and deletes undo keeps (each holds a
+/// copy of the workbook).
+const BOOK_UNDO_LIMIT: usize = 12;
+
 /// One undoable step: every cell it touched, with old and new content.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Edit {
     changes: Vec<CellChange>,
     rules: Vec<RuleChange>,
+    formats: Vec<FormatChange>,
+    layouts: Vec<LayoutChange>,
+    book: Option<BookSwap>,
     /// Where the cursor was, so undo can bring the user back to it.
     cursor: (u32, u32),
 }
 
 impl Edit {
+    fn is_empty(&self) -> bool {
+        self.changes.is_empty() && self.rules.is_empty() && self.formats.is_empty() && self.layouts.is_empty() && self.book.is_none()
+    }
+
+    /// Drop what this step did to `sheet`; true if nothing is left.
+    fn forget_sheet(&mut self, sheet: &str) -> bool {
+        self.changes.retain(|c| c.sheet != sheet);
+        self.rules.retain(|c| c.sheet != sheet);
+        self.formats.retain(|c| c.sheet != sheet);
+        self.layouts.retain(|c| c.sheet != sheet);
+        self.is_empty()
+    }
+
+    fn rename_sheet(&mut self, old: &str, new: &str) {
+        let fix = |s: &mut String| {
+            if s == old {
+                *s = new.to_string();
+            }
+        };
+        self.changes.iter_mut().for_each(|c| fix(&mut c.sheet));
+        self.rules.iter_mut().for_each(|c| fix(&mut c.sheet));
+        self.formats.iter_mut().for_each(|c| fix(&mut c.sheet));
+        self.layouts.iter_mut().for_each(|c| fix(&mut c.sheet));
+    }
+
+    fn sheets(&self) -> impl Iterator<Item = &String> {
+        self.changes
+            .iter()
+            .map(|c| &c.sheet)
+            .chain(self.rules.iter().map(|c| &c.sheet))
+            .chain(self.formats.iter().map(|c| &c.sheet))
+            .chain(self.layouts.iter().map(|c| &c.sheet))
+    }
+
     fn summary(&self, verb: &str) -> String {
+        if let Some(b) = &self.book {
+            return format!("{} ({})", verb, b.1);
+        }
         let n = self.changes.len();
+        if n == 0 && self.rules.is_empty() {
+            return match (self.formats.is_empty(), self.layouts.is_empty()) {
+                (false, true) => format!("{} (formatting)", verb),
+                (true, false) => format!("{} (layout)", verb),
+                _ => format!("{} (formatting and layout)", verb),
+            };
+        }
         match (n, self.rules.is_empty()) {
             (0, false) => format!("{} (filter, rules or formats)", verb),
             (n, true) => format!("{} ({} cell{})", verb, n, plural(n)),
@@ -313,10 +413,16 @@ impl AppState {
         if self.formula_concealed(col, row) {
             return String::new();
         }
-        self.workbook
-            .get_sheet(&self.sheet_name)
-            .map(|s| s.get_input(col, row).edit_text_with(&self.settings.parse_rules()))
-            .unwrap_or_default()
+        let Some(sheet) = self.workbook.get_sheet(&self.sheet_name) else { return String::new() };
+        let input = sheet.get_input(col, row);
+        // Dates, times and percentages are edited the way they were typed.
+        if let CellInput::Number(n) = input
+            && let Some(code) = self.cell_format(col, row).num_fmt.as_deref()
+            && let Some(text) = edit_text_for_format(*n, code)
+        {
+            return text;
+        }
+        input.edit_text_with(&self.settings.parse_rules())
     }
 
     pub fn cell_value(&self, col: u32, row: u32) -> Value {
@@ -333,7 +439,7 @@ impl AppState {
         let value = self.cell_value(col, row);
         let mut view = CellView::from_value(&value, note);
         if let Value::Number(n) = value {
-            view.text = self.settings.regional.format_number(n);
+            view.text = self.formatted_number(n, self.cell_format(col, row)).unwrap_or_else(|| self.settings.regional.format_number(n));
         }
         view
     }
@@ -422,9 +528,19 @@ impl AppState {
     }
 
     pub fn move_cursor(&mut self, d_col: i32, d_row: i32) {
-        let col = self.cursor_col.saturating_add_signed(d_col);
-        let row = self.step_rows(self.cursor_row, d_row);
-        self.select_cell(col, row);
+        let (mut col, mut row) = self.cursor();
+        // Leave a merged cell from its far side, as Excel does.
+        if let Some(m) = self.merge_at(col, row) {
+            col = if d_col > 0 { m.c1 } else if d_col < 0 { m.c0 } else { col };
+            row = if d_row > 0 { m.r1 } else if d_row < 0 { m.r0 } else { row };
+        }
+        let col = col.saturating_add_signed(d_col).min(MAX_COL);
+        let row = self.step_rows(row, d_row);
+        // Entering one lands on its top-left cell, which holds the value.
+        match self.merge_at(col, row) {
+            Some(m) => self.select_cell(m.c0, m.r0),
+            None => self.select_cell(col, row),
+        }
     }
 
     pub fn extend_selection(&mut self, d_col: i32, d_row: i32) {
@@ -650,9 +766,8 @@ impl AppState {
 
     /// Set one cell from user text (`=` starts a formula). Undoable.
     pub fn set_cell_text(&mut self, col: u32, row: u32, text: &str) {
-        let after = CellInput::parse_with(text, &self.settings.parse_rules());
         // A refusal is reported in the status line.
-        let _ = self.apply(vec![(col, row, after)]);
+        let _ = self.store_typed(col, row, text);
     }
 
     /// Clear every cell in the selection. Undoable.
@@ -697,7 +812,18 @@ impl AppState {
     /// undo step.
     /// Refused (with the reason in the status line) when protection forbids it.
     fn apply_with_rules(&mut self, cells: Vec<(u32, u32, CellInput)>, rules: Option<SheetRules>) -> Result<(), String> {
-        if let Err(e) = self.check_protection(&cells, rules.as_ref()) {
+        self.apply_step(Step { cells, rules, ..Step::default() })
+    }
+
+    /// Write cells, rules, formats and layout of the current sheet as one
+    /// undo step. Refused (with the reason in the status line) when
+    /// protection forbids it.
+    pub(crate) fn apply_step(&mut self, step: Step) -> Result<(), String> {
+        let Step { cells, rules, formats, layout } = step;
+        let checked = self
+            .check_protection(&cells, rules.as_ref())
+            .and_then(|()| self.check_look_change(&self.sheet_name, !formats.is_empty(), layout.as_ref()));
+        if let Err(e) = checked {
             self.status_message = e.clone();
             return Err(e);
         }
@@ -705,7 +831,7 @@ impl AppState {
         self.trace = None;
         self.evaluation = None;
         let sheet_name = self.sheet_name.clone();
-        let mut edit = Edit { changes: Vec::new(), rules: Vec::new(), cursor: (self.cursor_col, self.cursor_row) };
+        let mut edit = Edit { cursor: (self.cursor_col, self.cursor_row), ..Edit::default() };
         if let Some(after) = rules {
             let before = self.workbook.sheet_rules(&sheet_name).cloned().unwrap_or_default();
             if before != after {
@@ -715,6 +841,25 @@ impl AppState {
                 }
                 edit.rules.push(RuleChange { sheet: sheet_name.clone(), before, after });
             }
+        }
+        if let Some(after) = layout {
+            let before = self.workbook.layout(&sheet_name).cloned().unwrap_or_default();
+            if before != after {
+                self.workbook.set_layout(&sheet_name, after.clone())?;
+                edit.layouts.push(LayoutChange { sheet: sheet_name.clone(), before, after });
+            }
+        }
+        if !formats.is_empty() {
+            let current = self.workbook.sheet_formats(&sheet_name).cloned().unwrap_or_default();
+            let mut writes = Vec::with_capacity(formats.len());
+            for (key, after) in formats {
+                let before = current.get(key);
+                if before != after {
+                    writes.push((key, after));
+                    edit.formats.push(FormatChange { sheet: sheet_name.clone(), key, before, after });
+                }
+            }
+            self.workbook.set_formats(&sheet_name, &writes)?;
         }
         let mut writes = Vec::new();
         for (col, row, after) in cells {
@@ -729,7 +874,7 @@ impl AppState {
             self.status_message = e.clone();
             return Err(e);
         }
-        if !edit.changes.is_empty() || !edit.rules.is_empty() {
+        if !edit.is_empty() {
             self.undo_stack.push(edit);
             self.redo_stack.clear();
             self.mark_dirty();
@@ -749,6 +894,10 @@ impl AppState {
 
     /// Would replaying `edit` break protection added since?
     fn replay_allowed(&mut self, edit: &Edit, backwards: bool) -> bool {
+        if edit.book.is_some() && (self.workbook.structure_lock().is_some() || self.workbook.sheet_names().iter().any(|s| self.workbook.get_sheet(s).is_some_and(|s| s.protection().is_some()))) {
+            self.status_message = format!("Cannot {}: unprotect the sheets first", if backwards { "undo" } else { "redo" });
+            return false;
+        }
         let cells: Vec<(String, u32, u32, CellInput)> = edit
             .changes
             .iter()
@@ -756,7 +905,14 @@ impl AppState {
             .collect();
         let rules: Vec<(String, SheetRules)> =
             edit.rules.iter().map(|r| (r.sheet.clone(), if backwards { r.before.clone() } else { r.after.clone() })).collect();
-        match self.check_replay(&cells, &rules) {
+        let looks = edit.sheets().all(|sheet| {
+            let layout = edit.layouts.iter().find(|l| l.sheet == *sheet).map(|l| if backwards { &l.before } else { &l.after });
+            self.check_look_change(sheet, edit.formats.iter().any(|f| f.sheet == *sheet), layout).is_ok()
+        });
+        let checked = self.check_replay(&cells, &rules).and_then(|()| {
+            if looks { Ok(()) } else { Err("the sheet is protected against formatting".to_string()) }
+        });
+        match checked {
             Ok(()) => true,
             Err(e) => {
                 self.status_message = format!("Cannot {}: {}", if backwards { "undo" } else { "redo" }, e);
@@ -800,6 +956,23 @@ impl AppState {
     }
 
     fn replay(&mut self, edit: &Edit, backwards: bool) {
+        if let Some(book) = &edit.book {
+            let mut other = book.0.borrow_mut();
+            std::mem::swap(&mut self.workbook, &mut *other);
+            // Caches keyed by the generation must not mistake one for the other.
+            let g = self.workbook.generation().max(other.generation()) + 1;
+            self.workbook.set_generation(g);
+            drop(other);
+            self.trace = None;
+            self.evaluation = None;
+            if !self.workbook.has_sheet(&self.sheet_name) {
+                self.show_some_visible_sheet();
+            }
+            let (c, r) = edit.cursor;
+            self.select_cell(c, r);
+            self.mark_dirty();
+            return;
+        }
         // Group by sheet so each sheet recalculates once.
         type SheetCells<'a> = (&'a str, Vec<(u32, u32, CellInput)>);
         let mut by_sheet: Vec<SheetCells> = Vec::new();
@@ -818,7 +991,22 @@ impl AppState {
             let rules = if backwards { ch.before.clone() } else { ch.after.clone() };
             let _ = self.workbook.set_sheet_rules(&ch.sheet, rules);
         }
-        let touched = edit.changes.first().map(|c| &c.sheet).or(edit.rules.first().map(|r| &r.sheet));
+        for ch in &edit.layouts {
+            let layout = if backwards { ch.before.clone() } else { ch.after.clone() };
+            let _ = self.workbook.set_layout(&ch.sheet, layout);
+        }
+        let mut by_sheet: Vec<(&str, Vec<(FmtKey, u32)>)> = Vec::new();
+        for ch in &edit.formats {
+            let id = if backwards { ch.before } else { ch.after };
+            match by_sheet.iter_mut().find(|(s, _)| *s == ch.sheet) {
+                Some((_, list)) => list.push((ch.key, id)),
+                None => by_sheet.push((&ch.sheet, vec![(ch.key, id)])),
+            }
+        }
+        for (sheet, list) in by_sheet {
+            let _ = self.workbook.set_formats(sheet, &list);
+        }
+        let touched = edit.sheets().next();
         if let Some(sheet) = touched
             && *sheet != self.sheet_name
             && self.workbook.has_sheet(sheet)
@@ -1046,6 +1234,7 @@ impl AppState {
             .find(|n| !self.workbook.has_sheet(n))
             .expect("unbounded range");
         self.workbook.add_sheet(&name).expect("unused default sheet name");
+        self.forget_book_steps();
         let _ = self.switch_sheet(&name);
         self.mark_dirty();
         self.status_message = format!("Added {}", name);
@@ -1055,16 +1244,13 @@ impl AppState {
     pub fn rename_sheet(&mut self, old: &str, new: &str) -> Result<(), String> {
         self.check_structure()?;
         self.workbook.rename_sheet(old, new)?;
+        self.forget_book_steps();
         let new = new.trim();
         if self.sheet_name == old {
             self.sheet_name = new.to_string();
         }
         for edit in self.undo_stack.iter_mut().chain(self.redo_stack.iter_mut()) {
-            for ch in &mut edit.changes {
-                if ch.sheet == old {
-                    ch.sheet = new.to_string();
-                }
-            }
+            edit.rename_sheet(old, new);
         }
         self.mark_dirty();
         self.status_message = format!("Renamed '{}' to '{}'", old, new);
@@ -1074,11 +1260,9 @@ impl AppState {
     pub fn delete_sheet(&mut self, name: &str) -> Result<(), String> {
         self.check_structure()?;
         self.workbook.remove_sheet(name)?;
+        self.forget_book_steps();
         for stack in [&mut self.undo_stack, &mut self.redo_stack] {
-            stack.retain_mut(|edit| {
-                edit.changes.retain(|ch| ch.sheet != name);
-                !edit.changes.is_empty()
-            });
+            stack.retain_mut(|edit| !edit.forget_sheet(name));
         }
         if !self.workbook.has_sheet(&self.sheet_name) {
             self.show_some_visible_sheet();
@@ -1089,6 +1273,47 @@ impl AppState {
     }
 
     /// After the current sheet was hidden or removed: show the first visible one.
+    /// Undo steps that swap in a whole workbook would bring back sheets as
+    /// they were: after sheets are added, renamed or removed, those steps
+    /// (and everything before them) are forgotten.
+    fn forget_book_steps(&mut self) {
+        if let Some(i) = self.undo_stack.iter().rposition(|e| e.book.is_some()) {
+            self.undo_stack.drain(..=i);
+        }
+        if self.redo_stack.iter().any(|e| e.book.is_some()) {
+            self.redo_stack.clear();
+        }
+    }
+
+    /// Run a change that moves cells (insert or delete rows or columns) as
+    /// one undoable step.
+    pub(crate) fn book_step(&mut self, what: &'static str, change: impl FnOnce(&mut Workbook) -> Result<(), String>) -> Result<(), String> {
+        if self.editing && !self.commit_edit() {
+            return Err("Finish the entry first".to_string());
+        }
+        if self.workbook.get_sheet(&self.sheet_name).is_some_and(|s| s.protection().is_some()) {
+            let e = "The sheet is protected: unprotect it to insert or delete rows and columns".to_string();
+            self.protection_alert = Some(e.clone());
+            return Err(e);
+        }
+        let before = self.workbook.clone();
+        change(&mut self.workbook)?;
+        self.trace = None;
+        self.evaluation = None;
+        let book = BookSwap(std::rc::Rc::new(RefCell::new(before)), what);
+        self.undo_stack.push(Edit { book: Some(book), cursor: (self.cursor_col, self.cursor_row), ..Edit::default() });
+        self.redo_stack.clear();
+        // Each of these steps keeps a copy of the workbook: keep a few.
+        let books: Vec<usize> = self.undo_stack.iter().enumerate().filter(|(_, e)| e.book.is_some()).map(|(i, _)| i).collect();
+        if books.len() > BOOK_UNDO_LIMIT {
+            let cut = books[books.len() - BOOK_UNDO_LIMIT - 1];
+            self.undo_stack.drain(..=cut);
+        }
+        self.mark_dirty();
+        self.status_message = what.to_string();
+        Ok(())
+    }
+
     fn show_some_visible_sheet(&mut self) {
         if let Some(first) = self.workbook.visible_sheet_names().into_iter().next() {
             let _ = self.switch_sheet(&first);
@@ -1100,6 +1325,7 @@ impl AppState {
     pub fn duplicate_sheet(&mut self, name: &str, new_name: Option<&str>) -> Result<String, String> {
         self.check_structure()?;
         let copy = self.workbook.duplicate_sheet(name, new_name)?;
+        self.forget_book_steps();
         self.switch_sheet(&copy)?;
         self.mark_dirty();
         self.status_message = format!("Copied '{}' to '{}'", name, copy);
@@ -1114,6 +1340,7 @@ impl AppState {
         let target = (index as i64 + i64::from(offset)).clamp(0, last) as usize;
         if target != index {
             self.workbook.move_sheet(name, target)?;
+        self.forget_book_steps();
             self.mark_dirty();
         }
         Ok(())
