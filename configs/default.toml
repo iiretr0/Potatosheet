@@ -1,0 +1,140 @@
+# PotatoSheet settings
+# ====================
+#
+# Change these in the app (File > Options), or edit this file with any text
+# editor and use Reload in the Options window (or restart PotatoSheet).
+#
+# * Lines starting with # are comments.
+# * Leave out any setting to use its default; a setting with a mistake falls
+#   back to its default, and the app tells you which one.
+# * Keep several files for different setups and pick one when starting:
+#     gui --config path/to/my-settings.toml           (desktop app)
+#     potatosheet --config path/to/my-settings.toml   (terminal app)
+#   or set the POTATOSHEET_CONFIG environment variable to the file's path.
+#   A file that does not exist yet is created when settings are saved.
+# * `gui --print-default-config` prints this file with every default value.
+
+# How things look.
+[display]
+# Size of the whole window's contents: 0.75 to 2.5 (1.0 = normal).
+ui_scale = 1.0
+# Font in cells: "proportional" or "monospace" (every digit the same width).
+grid_font = "proportional"
+# Size of cell text at 100% zoom, in points: 8 to 36.
+grid_font_size = 13.0
+# Draw the lines between cells: true or false.
+show_gridlines = true
+# Colours: "light", "dark", "high-contrast" or "warm" (easy on the eyes).
+theme = "light"
+# The status bar shows the selection's sum.
+status_sum = true
+# The status bar shows the selection's average.
+status_average = true
+# The status bar shows how many cells have something in them.
+status_count = true
+# The status bar shows the smallest and largest number.
+status_min_max = false
+
+# How a new desktop window starts (the View tab changes these while you work).
+[view]
+# Grid zoom when a window opens, in percent: 25 to 400.
+zoom_percent = 100
+# Width of columns without their own width, in pixels at 100%: 24 to 240 (Excel: 64).
+column_width = 64.0
+# Height of rows without their own height, in pixels at 100%: 14 to 48 (Excel: 20).
+row_height = 20.0
+# Show the formula bar.
+show_formula_bar = true
+# Show the column letters and row numbers.
+show_headings = true
+# Start with the ribbon folded away (only the tab names show).
+ribbon_collapsed = false
+
+# Auto-save, backups and recovery copies.
+[saving]
+# Save your work automatically (files that have a name only).
+autosave = true
+# Seconds between auto-saves: 15 to 3600.
+autosave_interval_secs = 60
+# Copy a file's old version to the backup folder before it is first overwritten.
+keep_backups = true
+# Backups kept per file (older ones are deleted): 1 to 100.
+backups_to_keep = 10
+# Folder for backups, recovery copies and snapshots. "" = the standard folder.
+backup_folder = ""
+
+# How numbers, money and dates are shown and typed.
+[regional]
+# Money symbol, up to 8 characters: "$", "€", "£", "IQD"…
+currency_symbol = "$"
+# Where the symbol goes: "before" ($5) or "after" (5 €).
+currency_position = "before"
+# Decimal places for money: 0 to 6.
+currency_decimals = 2
+# How dates are shown and typed: "YYYY-MM-DD", "DD/MM/YYYY" or "MM/DD/YYYY".
+date_format = "YYYY-MM-DD"
+# Decimal mark: "." (1.5) or "," (1,5).
+decimal_separator = "."
+# Group digits in thousands when showing numbers: 1,234,567.
+thousands_separator = false
+
+# What happens while you type.
+[editing]
+# Where Enter moves after typing: "down", "right" or "stay" (Shift+Enter goes back).
+enter_moves = "down"
+# Where Tab moves: "right" or "down" (Shift+Tab goes back).
+tab_moves = "right"
+# Keep 007 and 0612 345 678 as typed (text), instead of turning them into numbers.
+keep_leading_zeros = true
+# Keep whole numbers over 15 digits (card and account numbers) as text, so no digit is lost.
+keep_long_numbers_as_text = true
+# Turn typed TRUE and FALSE into logical values.
+recognize_true_false = true
+
+# Settings for slow or old computers (desktop app).
+[performance]
+# Animate menus, panels and scrolling. false is snappier on weak machines.
+animations = true
+# Wait for the screen before drawing (no tearing). false can help with some old graphics drivers. Needs a restart.
+vsync = true
+# Largest side, in pixels, a picture is kept at in memory: 256 to 4096. Lower saves memory.
+picture_max_size = 1600
+
+# Your own colours, drawn over the theme's (desktop app).
+# Write a colour as "#RRGGBB", e.g. "#1E7145". Leave it "" for the theme's own.
+[colors]
+# Selection outline, active tab and highlighted buttons.
+accent = ""
+# The title bar and the File button.
+title_bar = ""
+# Behind the ribbon, formula bar and sheet tabs.
+window_background = ""
+# The ribbon's card.
+ribbon_background = ""
+# Text in the ribbon, menus and bars.
+text = ""
+# Cells with no fill of their own.
+cell_background = ""
+# Text in cells with no colour of their own.
+cell_text = ""
+# Lines between cells.
+grid_lines = ""
+# Behind the column letters and row numbers.
+headings_background = ""
+# The column letters and row numbers.
+headings_text = ""
+# Tint over selected cells (a light colour works best).
+selection = ""
+
+# Your own keyboard shortcuts in the desktop app. They win over the built-in ones.
+# Write the command's name as the app shows it (in the ribbon, menus or
+# title-bar search), then the keys. Ctrl means Cmd on macOS; use Control for
+# the real Control key there. Keys: A-Z, 0-9, F1-F20, Enter, Tab, Space,
+# Escape, Delete, Backspace, Insert, Home, End, PageUp, PageDown, arrows
+# (ArrowUp…), and symbols such as Plus, Minus, Equals, Comma, Period, Slash.
+# Examples:
+#   "Bold" = "Ctrl+Shift+B"
+#   "Insert Sheet Rows" = "Ctrl+Alt+R"
+#   "Freeze Panes" = "F9"
+#   "Wrap Text" = "Alt+W"
+[shortcuts]

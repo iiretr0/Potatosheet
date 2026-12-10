@@ -27,6 +27,8 @@ mod recent;
 mod templates;
 #[path = "gui/grid.rs"]
 mod grid;
+#[path = "gui/custom.rs"]
+mod custom;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -474,7 +476,10 @@ struct Rename {
 
 struct PotatoApp {
     state: AppState,
-    applied_theme: Option<Theme>,
+    /// The theme, colours and animation setting the style was made from.
+    applied_look: Option<custom::LookKey>,
+    /// The user's own shortcuts from the settings file.
+    shortcuts: Vec<custom::Shortcut>,
     applied_scale: Option<f32>,
     settings_dialog: Option<SettingsDialog>,
     logo: Option<TextureHandle>,
@@ -557,7 +562,8 @@ impl PotatoApp {
     fn new(state: AppState) -> Self {
         Self {
             state,
-            applied_theme: None,
+            applied_look: None,
+            shortcuts: Vec::new(),
             applied_scale: None,
             settings_dialog: None,
             logo: None,
@@ -898,7 +904,19 @@ impl PotatoApp {
         let shift = Modifiers::SHIFT;
         let mut run: Vec<Cmd> = Vec::new();
         let mut search = false;
+        let typing = self.state.editing || ctx.egui_wants_keyboard_input();
+        let custom = self.shortcuts.clone();
         ctx.input_mut(|i| {
+            // The user's own shortcuts first, so they win over built-in ones.
+            for sc in custom.iter().filter(|sc| !typing || sc.works_while_typing()) {
+                if take_key(i, sc.mods, sc.key) {
+                    run.push(sc.cmd);
+                    if sc.mods.alt {
+                        // Alt+letter also types a character on macOS.
+                        i.events.retain(|e| !matches!(e, Event::Text(_)));
+                    }
+                }
+            }
             let bindings: [(Modifiers, Key, Cmd); 17] = [
                 (cmd | shift, Key::S, Cmd::SaveAs),
                 (cmd, Key::S, Cmd::Save),
@@ -2018,16 +2036,23 @@ impl PotatoApp {
 
 impl eframe::App for PotatoApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        palette(self.state.settings.display.theme).toolbar_bg.to_normalized_gamma_f32()
+        custom::palette_for(&self.state.settings).toolbar_bg.to_normalized_gamma_f32()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let theme = self.state.settings.display.theme;
-        let pal = palette(theme);
-        if self.applied_theme != Some(theme) {
+        let pal = custom::palette_for(&self.state.settings);
+        let look = custom::LookKey::of(&self.state.settings);
+        if self.applied_look.as_ref() != Some(&look) {
             apply_visuals(theme, &ctx, &pal);
-            self.applied_theme = Some(theme);
+            let animate = self.state.settings.performance.animations;
+            ctx.global_style_mut(|style| {
+                style.animation_time = if animate { 1.0 / 12.0 } else { 0.0 };
+                style.scroll_animation =
+                    if animate { egui::style::ScrollAnimation::default() } else { egui::style::ScrollAnimation::none() };
+            });
+            self.applied_look = Some(look);
         }
         self.sync_ui_scale(&ctx);
 
@@ -2099,10 +2124,21 @@ impl eframe::App for PotatoApp {
         self.render_dialogs(&ctx, &pal);
         self.render_extra(&ctx, &pal);
         self.render_delete_confirm(&ctx, &pal);
-        if let Some(dialog) = self.settings_dialog.as_mut()
-            && settings_dialog::show(dialog, &mut self.state, &ctx, &pal)
-        {
-            self.settings_dialog = None;
+        if let Some(dialog) = self.settings_dialog.as_mut() {
+            let close = settings_dialog::show(dialog, &mut self.state, &ctx, &pal);
+            match dialog.file_request.take() {
+                Some(settings_dialog::FileRequest::Open) => self.open_settings_file(),
+                Some(settings_dialog::FileRequest::Reload) => {
+                    self.reload_settings();
+                    if let Some(d) = self.settings_dialog.as_mut() {
+                        *d = SettingsDialog::new(&self.state);
+                    }
+                }
+                None => {}
+            }
+            if close {
+                self.settings_dialog = None;
+            }
         }
         self.window_edges(&ctx, &pal);
     }
@@ -2175,9 +2211,34 @@ impl PotatoApp {
 }
 
 fn main() -> eframe::Result<()> {
-    let file = std::env::args().nth(1).map(PathBuf::from);
-    let state = AppState::startup(file.as_deref());
+    use potatosheet::cli::{Action, Cli};
+    let cli = match Cli::parse(std::env::args().skip(1)) {
+        Ok(cli) => cli,
+        Err(e) => {
+            eprintln!("{}", e);
+            std::process::exit(2);
+        }
+    };
+    match cli.action {
+        Action::Run => {}
+        Action::Help => {
+            print!("{}", Cli::help("gui", "a lightweight spreadsheet for potato computers"));
+            return Ok(());
+        }
+        Action::Version => {
+            println!("PotatoSheet {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Action::PrintDefaultConfig => {
+            print!("{}", potatosheet::settings::AppSettings::default().to_toml_string());
+            return Ok(());
+        }
+    }
+    let state = AppState::startup_with(cli.file.as_deref(), cli.config.as_deref());
     let mut app = PotatoApp::new(state);
+    app.apply_view_settings();
+    app.load_shortcuts();
+    let vsync = app.state.settings.performance.vsync;
     app.recent = Recent::load(app.state.settings_path());
     if let Some(path) = app.state.file_path.clone() {
         app.recent.add(&path);
@@ -2196,7 +2257,8 @@ fn main() -> eframe::Result<()> {
     if let Ok(icon) = eframe::icon_data::from_png_bytes(LOGO_PNG_BYTES) {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    options.glow_options.vsync = vsync;
     eframe::run_native("PotatoSheet", options, Box::new(|_cc| Ok(Box::new(app))))
 }
 

@@ -1,0 +1,15 @@
+# PotatoSheet: big and clear
+# ==========================
+#
+# Larger text and strong contrast, for low vision or a far-away screen.
+#     gui --config configs/big-text.toml
+
+[display]
+ui_scale = 1.5
+grid_font_size = 18.0
+theme = "high-contrast"
+
+[view]
+zoom_percent = 125
+column_width = 90.0
+row_height = 28.0

@@ -137,20 +137,69 @@ src/
 ├── io/          xlsx / ods / csv / json readers and writers (own ZIP and XML code)
 ├── app/         AppState: selection, editing, undo, commands (shared by both front-ends)
 ├── ui.rs        terminal UI
-├── settings.rs  user settings (TOML)
+├── settings.rs  user settings (TOML), written with a comment on every option
+├── cli.rs       command-line options shared by both apps
 ├── backup.rs    auto-save, recovery and backups
 └── bin/gui.rs   desktop app (egui) and its dialogs in bin/gui/
 ```
 
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) explains the design and how features plug in, and lists the known limits.
 
-## Settings
+## Settings and custom configs
 
-Settings are stored as TOML and can be changed in the app (**Settings** in the desktop app, `:set` in the terminal):
+Everything PotatoSheet lets you choose lives in one plain-text TOML file. **Every setting in it is explained by a comment right above it**, so you can customise the app with any text editor. Change settings in the app (**File ▸ Options**), or press **Edit settings file…** there to open the file, then **Reload** to apply your edits without restarting.
+
+The standard file is:
 
 - macOS: `~/Library/Application Support/potatosheet/settings.toml`
 - Windows: `%APPDATA%\potatosheet\settings.toml`
 - Linux: `$XDG_CONFIG_HOME/potatosheet/settings.toml` (or `~/.config/potatosheet/`)
+
+### What you can customise
+
+| Section | What it covers |
+| --- | --- |
+| `[display]` | Size of everything, cell font and size, gridlines, theme (light, dark, high contrast, warm), status-bar figures |
+| `[view]` | How a window starts: zoom, default column width and row height, formula bar, headings, folded ribbon |
+| `[saving]` | Auto-save and its interval, backups and how many to keep, the backup folder |
+| `[regional]` | Currency symbol and position, decimals, date format, decimal mark, thousands separators |
+| `[editing]` | Where Enter and Tab move, keeping leading zeros and long numbers as text, TRUE/FALSE |
+| `[performance]` | Animations, vsync and how big pictures are kept in memory, for slow machines |
+| `[colors]` | Your own colours over the theme: accent, title bar, backgrounds, text, cells, gridlines, headings, selection |
+| `[shortcuts]` | Your own keyboard shortcuts for any command, e.g. `"Wrap Text" = "Ctrl+Alt+W"` |
+
+A file only needs the settings you want to change: anything left out keeps its default, and a mistake only resets that one setting (the app tells you which).
+
+### Several configs
+
+Keep as many config files as you like and choose one when starting:
+
+```bash
+gui --config ~/potato.toml            # desktop app
+potatosheet --config ~/potato.toml    # terminal app
+POTATOSHEET_CONFIG=~/potato.toml gui  # or with an environment variable
+```
+
+A file that does not exist yet is created the first time settings are saved. To start from a complete, commented file:
+
+```bash
+gui --print-default-config > my-settings.toml
+```
+
+### Ready-made configs
+
+The [`configs/`](configs) folder has files to use as they are or to copy and change:
+
+| File | For |
+| --- | --- |
+| [`default.toml`](configs/default.toml) | Every setting with its default value and an explanation |
+| [`potato.toml`](configs/potato.toml) | The slowest machines: no animations, no vsync, small pictures, fewer disk writes |
+| [`big-text.toml`](configs/big-text.toml) | Large text and high contrast |
+| [`europe.toml`](configs/europe.toml) | `1.234,50 €` and `31/12/2026` |
+| [`night-purple.toml`](configs/night-purple.toml) | An example of your own colours |
+| [`my-shortcuts.toml`](configs/my-shortcuts.toml) | An example set of your own keyboard shortcuts |
+
+Shortcut names are the command names the app shows (in the ribbon, menus and title-bar search). `Ctrl` means `Cmd` on macOS, and `Control` is the real Control key. Your shortcuts win over the built-in ones, and **F1** lists them.
 
 ## Development
 

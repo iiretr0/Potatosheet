@@ -9,8 +9,16 @@
 //! * out-of-range numbers are clamped into range;
 //! * a file that is not valid TOML at all is set aside as
 //!   `settings.toml.broken` so the user's text is never lost.
+//!
+//! The file is written with a comment above every setting saying what it
+//! does and which values it takes (see [`file`]), so it doubles as the
+//! documentation. Several config files can be kept side by side and picked
+//! with `--config <file>` or `$POTATOSHEET_CONFIG`.
 
-use std::fmt::Write as _;
+mod file;
+
+use std::collections::BTreeMap;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -226,13 +234,142 @@ impl Default for EditingSettings {
     }
 }
 
+/// How a new desktop window starts. (Zoom and sizes can still be changed
+/// while working; these are the starting values.)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewSettings {
+    /// Grid zoom, in percent.
+    pub zoom_percent: u32,
+    /// Width of columns that have no width of their own, in pixels at 100%.
+    pub column_width: f32,
+    /// Height of rows that have no height of their own, in pixels at 100%.
+    pub row_height: f32,
+    pub show_formula_bar: bool,
+    pub show_headings: bool,
+    pub ribbon_collapsed: bool,
+}
+
+impl Default for ViewSettings {
+    fn default() -> Self {
+        ViewSettings {
+            zoom_percent: 100,
+            column_width: 64.0,
+            row_height: 20.0,
+            show_formula_bar: true,
+            show_headings: true,
+            ribbon_collapsed: false,
+        }
+    }
+}
+
+/// Knobs for slow computers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerformanceSettings {
+    /// Animate menus, scrolling and panels. Off is snappier on weak machines.
+    pub animations: bool,
+    /// Wait for the screen's refresh before drawing (no tearing). Off can
+    /// feel faster on some old graphics drivers.
+    pub vsync: bool,
+    /// Largest side, in pixels, a picture is kept at in memory.
+    pub picture_max_size: u32,
+}
+
+impl Default for PerformanceSettings {
+    fn default() -> Self {
+        PerformanceSettings { animations: true, vsync: true, picture_max_size: 1600 }
+    }
+}
+
+/// Colours drawn over the theme's own. Each is `"#RRGGBB"`, or empty for
+/// the theme's colour.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ColorSettings {
+    pub accent: String,
+    pub title_bar: String,
+    pub window_background: String,
+    pub ribbon_background: String,
+    pub text: String,
+    pub cell_background: String,
+    pub cell_text: String,
+    pub grid_lines: String,
+    pub headings_background: String,
+    pub headings_text: String,
+    pub selection: String,
+}
+
+impl ColorSettings {
+    /// Every colour by its name in the file, for checking and applying.
+    pub fn entries(&self) -> [(&'static str, &str); 11] {
+        [
+            ("accent", &self.accent),
+            ("title_bar", &self.title_bar),
+            ("window_background", &self.window_background),
+            ("ribbon_background", &self.ribbon_background),
+            ("text", &self.text),
+            ("cell_background", &self.cell_background),
+            ("cell_text", &self.cell_text),
+            ("grid_lines", &self.grid_lines),
+            ("headings_background", &self.headings_background),
+            ("headings_text", &self.headings_text),
+            ("selection", &self.selection),
+        ]
+    }
+
+    fn entries_mut(&mut self) -> [(&'static str, &mut String); 11] {
+        [
+            ("accent", &mut self.accent),
+            ("title_bar", &mut self.title_bar),
+            ("window_background", &mut self.window_background),
+            ("ribbon_background", &mut self.ribbon_background),
+            ("text", &mut self.text),
+            ("cell_background", &mut self.cell_background),
+            ("cell_text", &mut self.cell_text),
+            ("grid_lines", &mut self.grid_lines),
+            ("headings_background", &mut self.headings_background),
+            ("headings_text", &mut self.headings_text),
+            ("selection", &mut self.selection),
+        ]
+    }
+
+    /// A colour set in the file, if any.
+    pub fn get(&self, name: &str) -> Option<[u8; 3]> {
+        self.entries().into_iter().find(|(n, _)| *n == name).and_then(|(_, v)| parse_hex_color(v))
+    }
+}
+
+/// `#RRGGBB`, `RRGGBB` or `#RGB` as red, green and blue.
+pub fn parse_hex_color(text: &str) -> Option<[u8; 3]> {
+    let hex = text.trim().trim_start_matches('#');
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    match hex.len() {
+        6 => Some([byte(0)?, byte(2)?, byte(4)?]),
+        3 => {
+            let d: Vec<u8> = hex.chars().map(|c| c.to_digit(16).unwrap_or(0) as u8 * 17).collect();
+            Some([d[0], d[1], d[2]])
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AppSettings {
     pub display: DisplaySettings,
+    pub view: ViewSettings,
     pub saving: SavingSettings,
     pub regional: RegionalSettings,
     pub editing: EditingSettings,
+    pub performance: PerformanceSettings,
+    pub colors: ColorSettings,
+    /// Your own keyboard shortcuts in the desktop app: command name → keys,
+    /// as in `"Bold" = "Ctrl+B"`. They win over the built-in ones.
+    pub shortcuts: BTreeMap<String, String>,
 }
 
 // --------------------------------------------------------------- validation
@@ -244,6 +381,12 @@ pub const AUTOSAVE_RANGE: (u32, u32) = (15, 3600);
 pub const BACKUPS_RANGE: (u32, u32) = (1, 100);
 pub const CURRENCY_DECIMALS_MAX: u8 = 6;
 pub const CURRENCY_SYMBOL_MAX_CHARS: usize = 8;
+pub const ZOOM_PERCENT_RANGE: (u32, u32) = (25, 400);
+pub const COLUMN_WIDTH_RANGE: (f32, f32) = (24.0, 240.0);
+pub const ROW_HEIGHT_RANGE: (f32, f32) = (14.0, 48.0);
+pub const PICTURE_SIZE_RANGE: (u32, u32) = (256, 4096);
+/// The sections of the file, in the order they are written.
+pub const SECTIONS: [&str; 8] = ["display", "view", "saving", "regional", "editing", "performance", "colors", "shortcuts"];
 
 fn clamp_f32(name: &str, v: &mut f32, (lo, hi): (f32, f32), default: f32, warnings: &mut Vec<String>) {
     if !v.is_finite() {
@@ -301,6 +444,36 @@ impl AppSettings {
             symbol
         };
         r.currency_symbol = symbol;
+
+        let v = ViewSettings::default();
+        clamp_u32("view.zoom_percent", &mut self.view.zoom_percent, ZOOM_PERCENT_RANGE, &mut w);
+        clamp_f32("view.column_width", &mut self.view.column_width, COLUMN_WIDTH_RANGE, v.column_width, &mut w);
+        clamp_f32("view.row_height", &mut self.view.row_height, ROW_HEIGHT_RANGE, v.row_height, &mut w);
+        self.view.column_width = self.view.column_width.round();
+        self.view.row_height = self.view.row_height.round();
+        clamp_u32("performance.picture_max_size", &mut self.performance.picture_max_size, PICTURE_SIZE_RANGE, &mut w);
+
+        for (name, value) in self.colors.entries_mut() {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                value.clear();
+            } else if let Some([r, g, b]) = parse_hex_color(trimmed) {
+                // One spelling in the file: #RRGGBB.
+                *value = format!("#{:02X}{:02X}{:02X}", r, g, b);
+            } else {
+                w.push(format!("colors.{} = \"{}\" is not a colour like \"#1E7145\"; using the theme's", name, trimmed));
+                value.clear();
+            }
+        }
+        let shortcuts = std::mem::take(&mut self.shortcuts);
+        for (command, keys) in shortcuts {
+            let (command, keys) = (command.trim().to_string(), keys.trim().to_string());
+            if command.is_empty() || keys.is_empty() {
+                w.push(format!("shortcuts: \"{}\" = \"{}\" needs both a command and keys; ignored", command, keys));
+            } else {
+                self.shortcuts.insert(command, keys);
+            }
+        }
         w
     }
 
@@ -439,6 +612,12 @@ pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 // -------------------------------------------------------------- persistence
 
+/// The settings file to use: `explicit` (from `--config`) if given, else
+/// [`default_config_path`].
+pub fn config_path(explicit: Option<&Path>) -> Option<PathBuf> {
+    explicit.map(Path::to_path_buf).or_else(default_config_path)
+}
+
 /// Where the settings file goes: `$POTATOSHEET_CONFIG` if set, otherwise
 /// * macOS: `~/Library/Application Support/potatosheet/settings.toml`
 /// * Windows: `%APPDATA%\potatosheet\settings.toml`
@@ -502,12 +681,6 @@ pub struct LoadOutcome {
     pub warnings: Vec<String>,
 }
 
-const FILE_HEADER: &str = "\
-# PotatoSheet settings.
-# You can change these in the app (Settings), or edit this file while
-# PotatoSheet is closed. A setting with a mistake falls back to its default.
-";
-
 /// Does one section's table form a valid section?
 fn section_is_valid(section: &str, table: &Table) -> bool {
     let t = table.clone();
@@ -516,6 +689,10 @@ fn section_is_valid(section: &str, table: &Table) -> bool {
         "saving" => t.try_into::<SavingSettings>().is_ok(),
         "regional" => t.try_into::<RegionalSettings>().is_ok(),
         "editing" => t.try_into::<EditingSettings>().is_ok(),
+        "view" => t.try_into::<ViewSettings>().is_ok(),
+        "performance" => t.try_into::<PerformanceSettings>().is_ok(),
+        "colors" => t.try_into::<ColorSettings>().is_ok(),
+        "shortcuts" => t.values().all(Value::is_str),
         _ => false,
     }
 }
@@ -550,7 +727,8 @@ impl AppSettings {
                 continue;
             };
             for (key, v) in entries {
-                if !target.contains_key(&key) {
+                // Shortcuts are free-form: any command name may be a key.
+                if !target.contains_key(&key) && section != "shortcuts" {
                     warnings.push(format!("Unknown setting {}.{} ignored", section, key));
                     continue;
                 }
@@ -569,13 +747,9 @@ impl AppSettings {
         (settings, warnings)
     }
 
-    /// The settings as commented TOML.
+    /// The settings as TOML, with a comment above every setting.
     pub fn to_toml_string(&self) -> String {
-        let body = toml::to_string_pretty(self).expect("settings serialize");
-        let mut out = String::from(FILE_HEADER);
-        let _ = writeln!(out);
-        out.push_str(&body);
-        out
+        file::write(self)
     }
 
     /// Load from `path`. A missing file gives defaults; see the module docs.
@@ -641,7 +815,7 @@ impl AppSettings {
         let Some(Value::Table(target)) = all.get_mut(section) else {
             return Err(format!("Unknown settings section '{}'", section));
         };
-        if !target.contains_key(field) {
+        if !target.contains_key(field) && section != "shortcuts" {
             return Err(format!("Unknown setting '{}'", key));
         }
         target.insert(field.to_string(), parsed);
@@ -722,7 +896,7 @@ mod tests {
         s.editing.keep_leading_zeros = false;
 
         let text = s.to_toml_string();
-        assert!(text.starts_with("# PotatoSheet settings."));
+        assert!(text.starts_with("# PotatoSheet settings\n"));
         assert!(text.contains("theme = \"high-contrast\""));
         assert!(text.contains("date_format = \"DD/MM/YYYY\""));
         assert!(text.contains("decimal_separator = \",\""));

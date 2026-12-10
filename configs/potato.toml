@@ -1,0 +1,26 @@
+# PotatoSheet: potato mode
+# ========================
+#
+# For the slowest machines: old netbooks, 2 GB laptops, ancient graphics.
+# Everything else stays at its default. Start with:
+#     gui --config configs/potato.toml
+# (The full list of settings, each explained, is in configs/default.toml.)
+
+[display]
+# Plain look, no extras on the status bar to work out.
+status_average = false
+status_min_max = false
+
+[performance]
+# No animations: menus and scrolling respond at once.
+animations = false
+# Some old graphics drivers draw faster without waiting for the screen.
+vsync = false
+# Keep pictures small in memory.
+picture_max_size = 800
+
+[saving]
+# Slow disks: save every 5 minutes instead of every minute.
+autosave_interval_secs = 300
+# Fewer backup copies to write.
+backups_to_keep = 3

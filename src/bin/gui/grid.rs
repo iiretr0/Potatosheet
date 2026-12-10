@@ -20,8 +20,6 @@ use super::*;
 /// Excel's sizes at 100%: 64 px columns, 20 px rows.
 pub const DEFAULT_COL_WIDTH: f32 = 64.0;
 pub const DEFAULT_ROW_HEIGHT: f32 = 20.0;
-/// Largest side of a picture's texture: enough for the screen, light on memory.
-const TEXTURE_MAX: u32 = 1600;
 /// Space between a cell's edge and its text, at 100%.
 const PAD: f32 = 4.0;
 /// One indent step, at 100%.
@@ -576,8 +574,10 @@ impl PotatoApp {
         if let Some((_, t)) = self.textures.get(&key) {
             return t.clone();
         }
+        // Largest side kept in memory: enough for the screen, light on memory.
+        let max = self.state.settings.performance.picture_max_size;
         let texture = image::load_from_memory(&pic.data).ok().map(|img| {
-            let img = if img.width() > TEXTURE_MAX || img.height() > TEXTURE_MAX { img.thumbnail(TEXTURE_MAX, TEXTURE_MAX) } else { img };
+            let img = if img.width() > max || img.height() > max { img.thumbnail(max, max) } else { img };
             let rgba = img.to_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
             let color = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());

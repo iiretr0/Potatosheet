@@ -1,0 +1,22 @@
+# PotatoSheet: night purple
+# =========================
+#
+# An example of your own colours on top of the dark theme. Every colour is
+# "#RRGGBB"; any you leave out keeps the theme's own.
+#     gui --config configs/night-purple.toml
+
+[display]
+theme = "dark"
+
+[colors]
+accent = "#B388FF"
+title_bar = "#4A148C"
+window_background = "#1A1625"
+ribbon_background = "#241E33"
+text = "#E8E0F5"
+cell_background = "#15121D"
+cell_text = "#EDE7F6"
+grid_lines = "#2E2840"
+headings_background = "#211B2E"
+headings_text = "#B9A8D6"
+selection = "#7C4DFF"

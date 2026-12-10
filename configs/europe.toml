@@ -1,0 +1,13 @@
+# PotatoSheet: European numbers and dates
+# =======================================
+#
+# 1.234,50 €, dates as 31/12/2026, and Enter moving right as in some
+# accounting tools. Change the symbol for your currency.
+#     gui --config configs/europe.toml
+
+[regional]
+currency_symbol = "€"
+currency_position = "after"
+decimal_separator = ","
+thousands_separator = true
+date_format = "DD/MM/YYYY"

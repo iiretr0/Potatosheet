@@ -18,8 +18,19 @@ enum Section {
     Editing,
 }
 
+/// Something to do with the settings file, asked for by a button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileRequest {
+    /// Open it in a text editor.
+    Open,
+    /// Read it again after it was edited.
+    Reload,
+}
+
 /// Window state that is not itself a setting.
 pub struct SettingsDialog {
+    /// A button asked to open or reload the settings file.
+    pub file_request: Option<FileRequest>,
     section: Section,
     /// Typed currency symbol, applied once it is valid (so clearing the box
     /// to type a new one does not snap back to `$`).
@@ -37,6 +48,7 @@ impl SettingsDialog {
 
     fn from_settings(s: &AppSettings) -> Self {
         SettingsDialog {
+            file_request: None,
             section: Section::Display,
             symbol: s.regional.currency_symbol.clone(),
             folder: s.saving.backup_folder.clone(),
@@ -120,10 +132,28 @@ pub fn show(dialog: &mut SettingsDialog, state: &mut AppState, ctx: &egui::Conte
             ui.label(RichText::new(note).color(pal.error_text).size(11.5));
         }
         ui.separator();
-        ui.horizontal(|ui| {
-            if let Some(path) = &config_path {
+        if let Some(path) = &config_path {
+            ui.horizontal(|ui| {
                 hint(ui, &format!("Saved in {}", path));
-            }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Reload")
+                        .on_hover_text("Read the file again after editing it by hand")
+                        .clicked()
+                    {
+                        dialog.file_request = Some(FileRequest::Reload);
+                    }
+                    if ui
+                        .button("Edit settings file…")
+                        .on_hover_text("Open the file in a text editor: colours, shortcuts and every other setting are explained in it")
+                        .clicked()
+                    {
+                        dialog.file_request = Some(FileRequest::Open);
+                    }
+                });
+            });
+        }
+        ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let done = egui::Button::new(RichText::new("Done").color(pal.on_accent)).fill(pal.accent);
                 if ui.add(done).clicked() {

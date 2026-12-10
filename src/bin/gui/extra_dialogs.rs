@@ -385,7 +385,7 @@ impl PotatoApp {
             Extra::Function(d) => self.show_function(d, ctx, pal),
             Extra::Names(d) => self.show_names(d, ctx, pal),
             Extra::Table(d) => self.show_table(d, ctx, pal),
-            Extra::Shortcuts => show_shortcuts(ctx, pal),
+            Extra::Shortcuts => show_shortcuts(ctx, pal, &self.shortcuts),
             Extra::About => self.show_about(ctx, pal),
         };
         // A command run from the dialog may have opened another one.
@@ -1055,13 +1055,27 @@ impl PotatoApp {
     }
 }
 
-fn show_shortcuts(ctx: &egui::Context, pal: &Palette) -> bool {
+fn show_shortcuts(ctx: &egui::Context, pal: &Palette, custom: &[super::custom::Shortcut]) -> bool {
     let mut close = false;
     let modal = egui::Modal::new(Id::unique("shortcuts_dialog")).show(ctx, |ui| {
         ui.set_width(640.0);
         ui.heading("Keyboard Shortcuts");
         ui.add_space(6.0);
         egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
+            ui.label(RichText::new("Your shortcuts").strong().size(14.0).color(pal.accent_strong));
+            if custom.is_empty() {
+                hint(ui, pal, "None yet. Add your own in the [shortcuts] section of the settings file (Options ▸ Edit settings file…).");
+            } else {
+                egui::Grid::new("custom_shortcuts").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                    for sc in custom {
+                        let keys = ctx.format_shortcut(&egui::KeyboardShortcut::new(sc.mods, sc.key));
+                        ui.label(RichText::new(keys).monospace().color(pal.chrome_text));
+                        ui.label(sc.cmd.label());
+                        ui.end_row();
+                    }
+                });
+            }
+            ui.add_space(10.0);
             ui.columns(2, |cols| {
                 for (k, (section, keys)) in SHORTCUTS.iter().enumerate() {
                     let ui = &mut cols[k % 2];

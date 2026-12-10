@@ -324,8 +324,14 @@ impl AppState {
     /// given, and put anything worth knowing (settings problems, recovered
     /// work, a file that would not open) in the status line.
     pub fn startup(file: Option<&Path>) -> Self {
+        Self::startup_with(file, None)
+    }
+
+    /// [`startup`](Self::startup) with a settings file of the user's choice
+    /// (`--config`); `None` uses the standard one.
+    pub fn startup_with(file: Option<&Path>, config: Option<&Path>) -> Self {
         let mut state = Self::new(Workbook::new(), "Sheet1".to_string());
-        let mut notes = state.load_settings(crate::settings::default_config_path());
+        let mut notes = state.load_settings(crate::settings::config_path(config));
         if let Some(path) = file
             && let Err(e) = state.open_in_place(path)
         {

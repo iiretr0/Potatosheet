@@ -1,0 +1,18 @@
+# PotatoSheet: your own keyboard shortcuts
+# ========================================
+#
+# Name a command as the app shows it (ribbon, menus or the title-bar
+# search), then the keys. Ctrl means Cmd on macOS; Control is the real
+# Control key. Your shortcuts win over the built-in ones, and F1 in the app
+# lists them.
+#     gui --config configs/my-shortcuts.toml
+
+[shortcuts]
+"Freeze Panes" = "F9"
+"Wrap Text" = "Ctrl+Alt+W"
+"Merge & Center" = "Ctrl+Alt+M"
+"Insert Sheet Rows" = "Ctrl+Alt+R"
+"Delete Sheet Rows" = "Ctrl+Alt+D"
+"AutoFit Column Width" = "Ctrl+Alt+F"
+"Format Painter" = "Ctrl+Alt+P"
+"Pictures" = "Ctrl+Alt+I"
