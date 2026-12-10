@@ -84,9 +84,9 @@ mod tests {
     #[test]
     fn files_and_options() {
         assert_eq!(parse(&[]).unwrap(), Cli::default());
-        let cli = parse(&["book.xlsx", "--config", "potato.toml"]).unwrap();
+        let cli = parse(&["book.xlsx", "--config", "work.toml"]).unwrap();
         assert_eq!(cli.file, Some(PathBuf::from("book.xlsx")));
-        assert_eq!(cli.config, Some(PathBuf::from("potato.toml")));
+        assert_eq!(cli.config, Some(PathBuf::from("work.toml")));
         assert_eq!(parse(&["--config=a.toml"]).unwrap().config, Some(PathBuf::from("a.toml")));
         assert_eq!(parse(&["-c", "a.toml", "-psn_0_123"]).unwrap().config, Some(PathBuf::from("a.toml")));
         assert_eq!(parse(&["--print-default-config"]).unwrap().action, Action::PrintDefaultConfig);

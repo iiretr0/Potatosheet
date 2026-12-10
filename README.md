@@ -5,9 +5,8 @@
 <h1 align="center">PotatoSheet</h1>
 
 <p align="center">
-  <strong>A real spreadsheet for potato computers.</strong><br>
-  Opens and saves Excel files, starts in a blink and stays smooth on old laptops,
-  cheap netbooks and anything else that struggles with modern office apps.
+  <strong>An open source, lightweight spreadsheet app built fully in Rust.</strong><br>
+  Opens and saves Excel files, with a desktop app and a terminal UI on one engine.
 </p>
 
 <p align="center">
@@ -17,21 +16,19 @@
 
 ---
 
-## Why PotatoSheet?
+## About
 
-Office suites keep getting heavier. On a ten-year-old laptop, a 4 GB Chromebook running Linux or a school netbook, opening a spreadsheet can take a minute, and scrolling can stutter. **PotatoSheet exists so these machines can still do real spreadsheet work.**
+PotatoSheet is an open source, lightweight spreadsheet app written entirely in Rust. It is one small native program with no runtime, browser engine or account to sign in to. It opens and saves the same `.xlsx` files as Microsoft Excel, keeps their formatting, and works out Excel-style formulas (dynamic arrays and `LAMBDA` included). On a machine with no window system at all, or over SSH, the same spreadsheet runs in a terminal.
 
-It is one small native program with no runtime, browser engine or account to sign in to. It opens and saves the same `.xlsx` files as Microsoft Excel, keeps their formatting, and works out Excel-style formulas (dynamic arrays and `LAMBDA` included). On a machine with no window system at all, or over SSH, the same spreadsheet runs in a terminal.
-
-### Built for slow machines
+### Lightweight by design
 
 - **Small and native.** A single Rust binary, built with full link-time optimisation. There is no Electron and no web view.
-- **Light on the graphics card.** The desktop app draws with plain OpenGL (`glow`) instead of newer graphics APIs, so it runs on old integrated graphics too.
+- **Light on the graphics card.** The desktop app draws with plain OpenGL (`glow`) instead of newer graphics APIs, so it runs on integrated graphics too.
 - **Only draws what you see.** The grid lays out and paints only the visible cells, so a sheet with 100,000 rows scrolls as smoothly as one with 10.
 - **Calm when idle.** Nothing is redrawn while nothing changes, so the CPU and battery are left alone.
 - **Incremental recalculation.** Editing a cell only recalculates the formulas that depend on it.
 - **Pictures are decoded once** and kept at screen size, not at full camera resolution.
-- **Compressed files.** Saved `.xlsx` and `.ods` files are deflated like Excel's own, so they stay small on slow disks and USB sticks.
+- **Compressed files.** Saved `.xlsx` and `.ods` files are deflated like Excel's own, so they stay small.
 
 ## Highlights
 
@@ -71,9 +68,9 @@ cargo run --release --bin gui
 cargo run --release -- path/to/book.xlsx
 ```
 
-The first release build takes a few minutes, because it optimises the whole program at once; later builds are quick. Build in `--release` mode for everyday use: it is what makes PotatoSheet fast on slow hardware.
+The first release build takes a few minutes, because it optimises the whole program at once; later builds are quick. Build in `--release` mode for everyday use.
 
-**Old or weak machine?** Build on a faster computer with the same operating system if you have one, and copy the single file `target/release/gui` (`gui.exe` on Windows) over.
+The result is a single file, `target/release/gui` (`gui.exe` on Windows), that can be copied to any computer with the same operating system.
 
 **Linux:** **Open** and **Save As** use the desktop's own file window through `zenity` (GNOME/GTK) or `kdialog` (KDE). Without either, PotatoSheet shows its own folder browser.
 
@@ -164,7 +161,7 @@ The standard file is:
 | `[saving]` | Auto-save and its interval, backups and how many to keep, the backup folder |
 | `[regional]` | Currency symbol and position, decimals, date format, decimal mark, thousands separators |
 | `[editing]` | Where Enter and Tab move, keeping leading zeros and long numbers as text, TRUE/FALSE |
-| `[performance]` | Animations, vsync and how big pictures are kept in memory, for slow machines |
+| `[performance]` | Animations, vsync and how big pictures are kept in memory |
 | `[colors]` | Your own colours over the theme: accent, title bar, backgrounds, text, cells, gridlines, headings, selection |
 | `[shortcuts]` | Your own keyboard shortcuts for any command, e.g. `"Wrap Text" = "Ctrl+Alt+W"` |
 
@@ -175,9 +172,9 @@ A file only needs the settings you want to change: anything left out keeps its d
 Keep as many config files as you like and choose one when starting:
 
 ```bash
-gui --config ~/potato.toml            # desktop app
-potatosheet --config ~/potato.toml    # terminal app
-POTATOSHEET_CONFIG=~/potato.toml gui  # or with an environment variable
+gui --config ~/work.toml              # desktop app
+potatosheet --config ~/work.toml      # terminal app
+POTATOSHEET_CONFIG=~/work.toml gui    # or with an environment variable
 ```
 
 A file that does not exist yet is created the first time settings are saved. To start from a complete, commented file:
@@ -193,7 +190,7 @@ The [`configs/`](configs) folder has files to use as they are or to copy and cha
 | File | For |
 | --- | --- |
 | [`default.toml`](configs/default.toml) | Every setting with its default value and an explanation |
-| [`potato.toml`](configs/potato.toml) | The slowest machines: no animations, no vsync, small pictures, fewer disk writes |
+| [`low-resource.toml`](configs/low-resource.toml) | Lowest resource use: no animations, no vsync, small pictures, fewer disk writes |
 | [`big-text.toml`](configs/big-text.toml) | Large text and high contrast |
 | [`europe.toml`](configs/europe.toml) | `1.234,50 €` and `31/12/2026` |
 | [`night-purple.toml`](configs/night-purple.toml) | An example of your own colours |

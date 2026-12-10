@@ -1,9 +1,9 @@
-# PotatoSheet: potato mode
-# ========================
+# PotatoSheet: low resource use
+# ==============================
 #
-# For the slowest machines: old netbooks, 2 GB laptops, ancient graphics.
+# Uses as little CPU, memory and disk as possible.
 # Everything else stays at its default. Start with:
-#     gui --config configs/potato.toml
+#     gui --config configs/low-resource.toml
 # (The full list of settings, each explained, is in configs/default.toml.)
 
 [display]

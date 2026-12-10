@@ -2222,7 +2222,7 @@ fn main() -> eframe::Result<()> {
     match cli.action {
         Action::Run => {}
         Action::Help => {
-            print!("{}", Cli::help("gui", "a lightweight spreadsheet for potato computers"));
+            print!("{}", Cli::help("gui", "an open source, lightweight spreadsheet app built fully in Rust"));
             return Ok(());
         }
         Action::Version => {

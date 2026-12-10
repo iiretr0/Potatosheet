@@ -2,7 +2,7 @@
 name = "potatosheet"
 version = "0.1.0"
 edition = "2024"
-description = "A fast, lightweight spreadsheet that opens and saves Excel files, made to run well on old and low-end (\"potato\") computers"
+description = "An open source, lightweight spreadsheet app built fully in Rust, with a desktop app and a terminal UI that open and save Excel files"
 readme = "README.md"
 repository = "https://github.com/iiretr0/Potatosheet"
 keywords = ["spreadsheet", "excel", "xlsx", "lightweight", "egui"]
