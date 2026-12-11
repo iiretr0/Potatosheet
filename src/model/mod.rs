@@ -4,6 +4,7 @@
 pub mod address;
 pub mod cell;
 pub mod deps;
+pub mod kept;
 pub mod layout;
 pub mod names;
 pub mod protection;

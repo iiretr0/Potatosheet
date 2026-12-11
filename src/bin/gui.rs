@@ -871,13 +871,12 @@ impl PotatoApp {
     /// Can Ctrl+S write the open file without losing anything? (Otherwise
     /// it asks where to save.)
     fn saveable_path(&self) -> bool {
-        let single_sheet = self.state.workbook.sheet_names().len() == 1;
-        self.state
-            .file_path
-            .as_deref()
-            .and_then(FileFormat::from_path)
-            .is_some_and(|f| f.keeps_workbook() || (f.is_delimited() && single_sheet))
-            && !self.state.workbook.has_macros()
+        let wb = &self.state.workbook;
+        let single_sheet = wb.sheet_names().len() == 1;
+        self.state.file_path.as_deref().and_then(FileFormat::from_path).is_some_and(|f| {
+            let keeps_macros = !wb.has_macros() || (wb.macros_kept() && f == FileFormat::Xlsm);
+            (f.keeps_workbook() || (f.is_delimited() && single_sheet)) && keeps_macros
+        })
     }
 
     fn copy(&mut self, ctx: &egui::Context) {

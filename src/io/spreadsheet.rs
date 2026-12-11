@@ -268,6 +268,12 @@ pub(crate) fn load(path: &Path) -> Result<(Workbook, Vec<String>), String> {
                     }
                 }
                 wb.set_structure_lock(extras.structure);
+                wb.set_kept_package(extras.kept);
+                for (name, color) in extras.tab_colors {
+                    if wb.has_sheet(&name) {
+                        let _ = wb.set_tab_color(&name, Some(color));
+                    }
+                }
                 // Cell formats, widths, heights, merged cells, panes, pictures.
                 for (name, mut read) in extras.layouts {
                     if !wb.has_sheet(&name) {
@@ -285,9 +291,13 @@ pub(crate) fn load(path: &Path) -> Result<(Workbook, Vec<String>), String> {
         }
     }
 
-    if matches!(excel.vba_project(), Ok(Some(_))) {
+    if matches!(excel.vba_project(), Ok(Some(_))) || wb.macros_kept() {
         wb.set_has_macros(true);
-        notes.push("This file has macros. PotatoSheet does not run or keep them: save as .xlsx to keep your data".to_string());
+        notes.push(if wb.macros_kept() {
+            "This file has macros. PotatoSheet never runs them, and keeps them when you save as .xlsm".to_string()
+        } else {
+            "This file has macros. PotatoSheet does not run or keep them: save as .xlsx to keep your data".to_string()
+        });
     }
     Ok((wb, notes))
 }

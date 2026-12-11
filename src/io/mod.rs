@@ -25,11 +25,14 @@ pub mod ods;
 pub mod spreadsheet;
 pub mod text;
 pub mod xlsx;
+mod xlsx_keep;
 mod xlsx_layout;
 mod xlsx_review;
 mod xlsx_rules;
 mod xml;
-mod zip;
+pub mod zip;
+
+pub use xlsx_keep::package_problems;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ExportMode {
@@ -292,9 +295,14 @@ pub fn save(workbook: &Workbook, active_sheet: &str, path: &Path, mode: ExportMo
             let content = export_sheet_delimited(workbook, active_sheet, mode, format.delimiter())?;
             text::encode_for_excel(&content)
         }
-        FileFormat::Xlsx => xlsx::write(workbook, active_sheet, mode, false)?,
+        FileFormat::Xlsx => {
+            if workbook.macros_kept() {
+                notes.push("Macros are kept only in .xlsm files: this copy has none".to_string());
+            }
+            xlsx::write(workbook, active_sheet, mode, false)?
+        }
         FileFormat::Xlsm => {
-            if workbook.has_macros() {
+            if workbook.has_macros() && !workbook.macros_kept() {
                 return Err("This workbook has macros, which PotatoSheet cannot keep. Save it as .xlsx \
                             (your data and formulas are kept; the original file is untouched)"
                     .to_string());
@@ -627,6 +635,7 @@ mod tests {
         let path = dir.join("book.xlsx");
         let saved = save(&original, "Sheet1", &path, ExportMode::Raw).unwrap();
         assert!(saved.complete);
+        assert_eq!(package_problems(&fs::read(&path).unwrap()), Vec::<String>::new());
         let raw = unzipped(&path);
         assert!(raw.contains("<tabColor rgb=\"FFFF0000\"/>"));
         assert!(raw.contains("_xlfn.CONCAT("), "newer functions carry their prefix");
@@ -637,6 +646,7 @@ mod tests {
         assert!(back.notes.is_empty(), "{:?}", back.notes);
         let back = back.workbook;
         check_common(&back, &original);
+        assert_eq!(back.get_sheet("Sheet1").unwrap().tab_color(), Some([255, 0, 0]), "tab colours come back");
         // Formulas keep their Excel text; control characters come back.
         assert_eq!(back.input("Sheet1", 1, 1).source_text(), "=CONCAT(A1,\"-\",'Data & Notes'!A1)");
         assert_eq!(back.value("Sheet1", 5, 0), Value::Text("bell\u{7} and _x0041_".into()));

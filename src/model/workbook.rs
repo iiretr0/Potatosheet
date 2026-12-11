@@ -66,8 +66,11 @@ pub struct Workbook {
     /// Formulas that use names or table references, with those replaced by
     /// the cells they stand for. The graph and evaluator use this version.
     bound: HashMap<CellKey, Expr>,
-    /// The file this came from had VBA macros (which are not kept).
+    /// The file this came from had VBA macros.
     has_macros: bool,
+    /// Macros, document properties and custom XML from the file, written
+    /// back unchanged.
+    kept: Option<std::rc::Rc<crate::model::kept::KeptPackage>>,
     /// Dynamic arrays by anchor cell.
     spills: HashMap<CellKey, Spill>,
     /// Cells filled by a spill (anchors excluded) → their anchor.
@@ -115,6 +118,7 @@ impl Workbook {
             tables: Vec::new(),
             bound: HashMap::new(),
             has_macros: false,
+            kept: None,
             spills: HashMap::new(),
             spill_owner: HashMap::new(),
             blocked: HashMap::new(),
@@ -182,6 +186,18 @@ impl Workbook {
         }
         for name in &mut self.names {
             rename_sheet_in(&mut name.formula, &old_name, &new);
+        }
+        // Charts kept from the file plot ranges by sheet name.
+        for sheet in self.sheets.values_mut() {
+            if let Some(objects) = sheet.layout().objects.clone() {
+                let mut layout = sheet.layout().clone();
+                let mut changed = (*objects).clone();
+                changed.rename_sheet(&old_name, &new);
+                if changed != *objects {
+                    layout.objects = Some(std::rc::Rc::new(changed));
+                    sheet.set_layout(layout);
+                }
+            }
         }
         self.sheets.get_mut(&id).expect("sheet exists").set_name(new);
         self.rebuild();
@@ -289,7 +305,10 @@ impl Workbook {
         copy.set_rules(self.sheets[&src].rules().clone());
         copy.set_protection(self.sheets[&src].protection().cloned());
         *copy.formats_mut() = self.sheets[&src].formats().clone();
-        copy.set_layout(self.sheets[&src].layout().clone());
+        let mut layout = self.sheets[&src].layout().clone();
+        // Macros tell sheets apart by code name: the copy gets none.
+        layout.code_name = None;
+        copy.set_layout(layout);
         for (&(col, row), input) in self.sheets[&src].iter_cells() {
             copy.put(col, row, input.clone());
         }
@@ -556,6 +575,20 @@ impl Workbook {
 
     pub(crate) fn set_has_macros(&mut self, yes: bool) {
         self.has_macros = yes;
+    }
+
+    /// Parts of the file kept unchanged for the next save.
+    pub fn kept_package(&self) -> Option<&crate::model::kept::KeptPackage> {
+        self.kept.as_deref()
+    }
+
+    pub(crate) fn set_kept_package(&mut self, kept: crate::model::kept::KeptPackage) {
+        self.kept = (!kept.is_empty()).then(|| std::rc::Rc::new(kept));
+    }
+
+    /// Will saving as `.xlsm` keep the macros?
+    pub fn macros_kept(&self) -> bool {
+        self.kept_package().is_some_and(|k| k.vba.is_some())
     }
 
     // ---------------------------------------------------------------- binding

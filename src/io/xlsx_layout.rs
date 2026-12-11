@@ -127,7 +127,7 @@ fn apply_tint([r, g, b]: Rgb, tint: f64) -> Rgb {
 
 /// A `<color>`-like element: `rgb`, `theme` (+ `tint`) or `indexed`.
 /// `None` for automatic colours.
-fn read_color(attrs: &[(String, String)], theme: &[Rgb]) -> Option<Rgb> {
+pub(crate) fn read_color(attrs: &[(String, String)], theme: &[Rgb]) -> Option<Rgb> {
     if get(attrs, "auto").is_some_and(|v| v == "1" || v == "true") {
         return None;
     }
@@ -341,6 +341,8 @@ pub(crate) struct SheetRead {
     default_row_px: Option<f32>,
     /// Relationship id of the sheet's drawing (pictures).
     pub drawing: Option<String>,
+    /// The `<tabColor>` element's attributes (resolved once the theme is known).
+    pub tab_color: Option<Vec<(String, String)>>,
 }
 
 impl SheetRead {
@@ -900,8 +902,9 @@ pub(crate) fn row_attrs(layout: &SheetLayout, formats: &SheetFormats, row: u32, 
 }
 
 /// A drawing part placing the sheet's pictures, with its relationships.
-/// `first_image` numbers the media files; returns (drawing xml, rels xml).
-pub(crate) fn drawing_xml(pictures: &[Picture], first_image: usize) -> (String, String) {
+/// `first_image` numbers the media files and `first_id` the shapes;
+/// returns (drawing xml, rels xml).
+pub(crate) fn drawing_xml(pictures: &[Picture], first_image: usize, first_id: u32) -> (String, String) {
     let emu = |px: f32| (f64::from(px) * EMU_PER_PX).round() as i64;
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" \
@@ -932,7 +935,7 @@ pub(crate) fn drawing_xml(pictures: &[Picture], first_image: usize) -> (String, 
             emu(p.offset.1),
             cx,
             cy,
-            k + 2,
+            first_id as usize + k,
             xml::attr(&p.name),
             xml::attr(&p.description),
             rid,
@@ -1013,7 +1016,7 @@ mod tests {
         let mut p = Picture::from_bytes("Logo", png.clone(), (2, 5), 500.0).unwrap();
         p.offset = (3.0, 4.0);
         p.size = (80.0, 60.0);
-        let (xml, rels) = drawing_xml(std::slice::from_ref(&p), 1);
+        let (xml, rels) = drawing_xml(std::slice::from_ref(&p), 1, 2);
         assert!(rels.contains("../media/image1.png"));
         let (found, skipped) = read_drawing(&xml);
         assert_eq!(skipped, 0);

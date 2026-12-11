@@ -225,7 +225,6 @@ impl<'a> ZipReader<'a> {
     }
 
     /// Names of the entries, in archive order.
-    #[cfg(test)]
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().map(|e| e.0.as_str())
     }

@@ -6,7 +6,9 @@
 //! validation, conditional formatting, notes, protection and locked or
 //! hidden cells, cell formatting (number formats, fonts, fills, borders,
 //! alignment), column widths, row heights, merged cells, frozen panes and
-//! pictures. Not kept: charts and macros.
+//! pictures. Charts, shapes, the theme, custom XML, document properties and
+//! (in `.xlsm` files) macros from the file that was opened are written back
+//! unchanged (see `xlsx_keep`).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -16,6 +18,7 @@ use crate::formula::dialect::excel_file_function;
 use crate::formula::parser::parse_formula;
 use crate::formula::value::{ErrorKind, Value};
 use crate::io::xml;
+use crate::io::xlsx_keep::{rel_xml, KeptWriter};
 use crate::io::xlsx_layout::{self, XfTable};
 use crate::io::xlsx_review;
 use crate::io::xlsx_rules::{self, Dxfs};
@@ -192,6 +195,7 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
     let mut drawing_parts: Vec<usize> = Vec::new();
     let mut image_kinds: Vec<&'static str> = Vec::new();
     let mut image_no = 1usize;
+    let mut kept = KeptWriter::default();
 
     for (i, name) in sheets.iter().enumerate() {
         let sheet = wb.get_sheet(name).expect("listed sheet exists");
@@ -205,8 +209,15 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
         }
 
         let mut out = format!("{}<worksheet xmlns=\"{}\" xmlns:r=\"{}\">", XML_DECL, MAIN_NS, REL_NS);
-        if let Some([r, g, b]) = sheet.tab_color() {
-            let _ = write!(out, "<sheetPr><tabColor rgb=\"FF{:02X}{:02X}{:02X}\"/></sheetPr>", r, g, b);
+        let code_name = sheet.layout().code_name.as_deref().map(|c| format!(" codeName=\"{}\"", xml::attr(c))).unwrap_or_default();
+        match sheet.tab_color() {
+            Some([r, g, b]) => {
+                let _ = write!(out, "<sheetPr{}><tabColor rgb=\"FF{:02X}{:02X}{:02X}\"/></sheetPr>", code_name, r, g, b);
+            }
+            None if !code_name.is_empty() => {
+                let _ = write!(out, "<sheetPr{}/>", code_name);
+            }
+            None => {}
         }
         let extent = wb.used_extent(name);
         let dim = extent.map(|(c, r)| range_ref(&Bounds { c0: 0, r0: 0, c1: c, r1: r })).unwrap_or_else(|| "A1".into());
@@ -360,7 +371,7 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
             zip_later(&mut sheet_parts, format!("xl/comments{}.xml", i + 1), format!("{}{}", XML_DECL, xlsx_review::comments_xml(&rules.notes)));
             zip_later(&mut sheet_parts, format!("xl/drawings/vmlDrawing{}.vml", i + 1), xlsx_review::vml_xml(&rules.notes, i + 1));
         }
-        if !layout.pictures.is_empty() {
+        if !layout.pictures.is_empty() || layout.objects.is_some() {
             let rid = format!("rId{}", sheet_tables.len() + 3);
             let _ = write!(rels, "<Relationship Id=\"{}\" Type=\"{}/drawing\" Target=\"../drawings/drawing{}.xml\"/>", rid, REL_NS, i + 1);
             // <drawing> comes before <legacyDrawing> and <tableParts>.
@@ -369,7 +380,12 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
                 Some(at) => out.insert_str(at, &drawing),
                 None => out.push_str(&drawing),
             }
-            let (xml, drels) = xlsx_layout::drawing_xml(&layout.pictures, image_no);
+            let first_id = layout.objects.as_ref().map_or(0, |o| o.max_shape_id) + 2;
+            let (mut xml, mut drels) = xlsx_layout::drawing_xml(&layout.pictures, image_no, first_id);
+            if let Some(objects) = &layout.objects {
+                let path = format!("xl/drawings/drawing{}.xml", i + 1);
+                kept.merge_drawing(&mut zip, objects, &path, &mut xml, &mut drels)?;
+            }
             for p in &layout.pictures {
                 zip.add(&format!("xl/media/image{}.{}", image_no, p.kind.extension()), &p.data)?;
                 image_no += 1;
@@ -390,6 +406,25 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
                 format!("{}<Relationships xmlns=\"{}\">{}</Relationships>", XML_DECL, PKG_REL_NS, rels),
             );
         }
+    }
+
+    // Parts kept from the opened file: document properties from the
+    // package root; theme, custom XML and (in .xlsm) macros from the workbook.
+    let mut root_rels = String::new();
+    let mut book_rels = String::new();
+    let mut code_name = None;
+    if let Some(k) = wb.kept_package() {
+        for (n, (rel_type, set)) in k.package_parts.iter().enumerate() {
+            let paths = kept.write_set(&mut zip, set)?;
+            rel_xml(&mut root_rels, &format!("rIdK{}", n + 1), rel_type, &paths[0], false);
+        }
+        let vba = k.vba.iter().filter(|_| macro_enabled);
+        for (n, (rel_type, set)) in k.workbook_parts.iter().chain(vba).enumerate() {
+            let paths = kept.write_set(&mut zip, set)?;
+            let target = paths[0].strip_prefix("xl/").map_or_else(|| format!("/{}", paths[0]), str::to_string);
+            rel_xml(&mut book_rels, &format!("rIdK{}", n + 1), rel_type, &target, false);
+        }
+        code_name = k.code_name.as_deref();
     }
 
     // Content types.
@@ -450,13 +485,14 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
             i
         );
     }
+    types.push_str(&kept.content_types_xml());
     types.push_str("</Types>");
     zip.add("[Content_Types].xml", types.as_bytes())?;
     zip.add(
         "_rels/.rels",
         format!(
-            "{}<Relationships xmlns=\"{}\"><Relationship Id=\"rId1\" Type=\"{}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>",
-            XML_DECL, PKG_REL_NS, REL_NS
+            "{}<Relationships xmlns=\"{}\"><Relationship Id=\"rId1\" Type=\"{}/officeDocument\" Target=\"xl/workbook.xml\"/>{}</Relationships>",
+            XML_DECL, PKG_REL_NS, REL_NS, root_rels
         )
         .as_bytes(),
     )?;
@@ -471,10 +507,11 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
         .position(|s| s.eq_ignore_ascii_case(active) && wb.get_sheet(s).is_some_and(|s| s.is_visible()))
         .unwrap_or(first_visible);
     let mut book = format!(
-        "{}<workbook xmlns=\"{}\" xmlns:r=\"{}\">{}<bookViews><workbookView activeTab=\"{}\"/></bookViews><sheets>",
+        "{}<workbook xmlns=\"{}\" xmlns:r=\"{}\">{}{}<bookViews><workbookView activeTab=\"{}\"/></bookViews><sheets>",
         XML_DECL,
         MAIN_NS,
         REL_NS,
+        code_name.map(|c| format!("<workbookPr codeName=\"{}\"/>", xml::attr(c))).unwrap_or_default(),
         xlsx_review::workbook_protection_xml(wb.structure_lock()),
         active_index
     );
@@ -523,6 +560,7 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
         let _ = write!(wb_rels, "<Relationship Id=\"rId{}\" Type=\"{}/sheetMetadata\" Target=\"metadata.xml\"/>", n + 3, REL_NS);
         zip.add("xl/metadata.xml", format!("{}{}", XML_DECL, DYNAMIC_ARRAY_METADATA).as_bytes())?;
     }
+    wb_rels.push_str(&book_rels);
     wb_rels.push_str("</Relationships>");
     zip.add("xl/_rels/workbook.xml.rels", wb_rels.as_bytes())?;
 

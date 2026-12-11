@@ -205,12 +205,24 @@ cargo test                    # unit and integration tests
 cargo clippy --all-targets    # lints (kept warning-free)
 ```
 
+### Compatibility suite
+
+`cargo test --test compat` opens every workbook in `tests/fixtures`, saves it, and checks that:
+
+- the saved file is structurally sound (no missing parts or broken links inside it)
+- every cell comes back with the same value
+- nothing PotatoSheet does not edit was lost, such as charts, macros or document properties
+- saving a second time gives the same file layout
+
+To test your own real-world files, put `.xlsx` or `.xlsm` files in `tests/corpus/` (ignored by git) and run the same command.
+
 ## Known limits
 
 PotatoSheet covers the everyday work most people do in Excel, but not all of Excel yet. Being honest about the gaps:
 
-- **Charts, shapes and text boxes** are not drawn, and are dropped when an Excel file is saved again (pictures are kept). You are told when this happens.
-- **Macros and VBA** are never run, and are not kept when saving.
+- **Charts, shapes and text boxes** are not drawn yet. They are kept exactly as they were when an Excel file is saved again, and charts follow a renamed sheet.
+- **Macros and VBA** are never run. They are kept when you save as `.xlsm`, and dropped (with a warning) when you save as `.xlsx`.
+- **Pivot tables, slicers, form controls and links to other workbooks** are dropped when saving (the cells they showed are kept). You are told when this happens.
 - **Printing** and page setup are not available yet: export to CSV or open the saved `.xlsx` elsewhere to print.
 - **`.ods` files** keep their data, formulas and rules, but not their cell formatting yet. Use `.xlsx` to keep formatting.
 - **Fonts:** the font name is kept in the file, but cells are drawn with PotatoSheet's own font (or its monospace font for Courier and Consolas).

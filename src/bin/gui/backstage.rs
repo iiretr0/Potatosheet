@@ -505,7 +505,12 @@ impl PotatoApp {
                 }
             });
             if app.state.workbook.has_macros() {
-                Self::card(ui, pal, Icon::ErrorCheck, "Macros", "This workbook has macros. They are never run, and are not kept when saving.", |_| {});
+                let text = if app.state.workbook.macros_kept() {
+                    "This workbook has macros. They are never run here, and are kept when you save as .xlsm."
+                } else {
+                    "This workbook has macros. They are never run, and are not kept when saving."
+                };
+                Self::card(ui, pal, Icon::ErrorCheck, "Macros", text, |_| {});
             }
         };
         let right = |app: &mut Self, ui: &mut Ui| {

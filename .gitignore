@@ -1,3 +1,6 @@
 /target
 
 .DS_Store
+
+# Your own workbooks for the compatibility suite (cargo test --test compat)
+/tests/corpus/

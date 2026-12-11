@@ -499,7 +499,8 @@ impl Picture {
 
 // ------------------------------------------------------------------- layout
 
-/// Column widths, row heights, merged cells, frozen panes and pictures.
+/// Column widths, row heights, merged cells, frozen panes, pictures, and
+/// drawing objects kept from the file.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SheetLayout {
     /// Columns with their own width, in pixels at 100%.
@@ -513,6 +514,10 @@ pub struct SheetLayout {
     /// Frozen panes: how many columns and rows stay in view.
     pub freeze: Option<(u32, u32)>,
     pub pictures: Vec<Picture>,
+    /// Charts, shapes and text boxes from the file, kept unchanged.
+    pub objects: Option<std::rc::Rc<crate::model::kept::KeptObjects>>,
+    /// The sheet's code name, which macros refer to (`Sheet1`).
+    pub code_name: Option<String>,
 }
 
 impl SheetLayout {

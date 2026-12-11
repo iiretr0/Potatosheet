@@ -20,8 +20,10 @@ use crate::model::rules::{
 use crate::model::protection::{SheetProtection, WorkbookProtection};
 use crate::model::rules::Note;
 use crate::model::Workbook;
-use super::xlsx_layout::{place_pictures, read_drawing, read_styles, read_theme, SheetRead};
+use super::xlsx_layout::{place_pictures, read_color, read_drawing, read_styles, read_theme, SheetRead};
 use crate::model::layout::{CellFormat, Picture, SheetLayout};
+use super::xlsx_keep::{self, collect_set, raw_rels, ContentTypes};
+use crate::model::kept::{KeptObjects, KeptPackage};
 use super::xlsx_review::{read_cell_xfs, read_comments, read_sheet_protection, read_workbook_protection, CellLocks};
 
 // =================================================================== writing
@@ -600,6 +602,8 @@ fn read_sheet(
                 layout.element(&name, &attrs, None);
             }
             "sheetProtection" => protection = read_sheet_protection(&attrs),
+            "sheetPr" => layout.layout.code_name = get(&attrs, "codeName").map(str::to_string),
+            "tabColor" => layout.tab_color = Some(attrs),
             "protectedRange" => locks.protected_range(&attrs),
             "row" => {
                 current_row = get(&attrs, "r").and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0).map(|n| n - 1);
@@ -763,7 +767,11 @@ pub(crate) struct Extras {
     pub xf_formats: Vec<CellFormat>,
     /// Layout and cell formats (as xf indexes) of every sheet.
     pub layouts: Vec<(String, SheetRead)>,
+    /// Sheet tab colours.
+    pub tab_colors: Vec<(String, Rgb)>,
     pub structure: Option<WorkbookProtection>,
+    /// Macros, theme, custom XML and document properties, kept unchanged.
+    pub kept: KeptPackage,
     pub notes: Notes,
 }
 
@@ -789,10 +797,16 @@ pub(crate) fn read(path: &Path) -> Result<Extras, String> {
     let theme = read_theme(&zip.read_text(&theme_part)?.unwrap_or_default());
     let mut notes = BTreeSet::new();
     let mut out = Extras { xf_formats: read_styles(&styles, &theme), ..Extras::default() };
+    let types = ContentTypes::read(&zip)?;
+    read_package(&zip, &types, &mut out.kept, &mut notes)?;
     for ev in Reader::new(&book) {
         let Event::Start { name, attrs } = ev else { continue };
         if name == "workbookProtection" {
             out.structure = read_workbook_protection(&attrs);
+            continue;
+        }
+        if name == "workbookPr" {
+            out.kept.code_name = get(&attrs, "codeName").map(str::to_string);
             continue;
         }
         if name != "sheet" {
@@ -807,11 +821,21 @@ pub(crate) fn read(path: &Path) -> Result<Extras, String> {
         drop(src);
         rules.notes = sheet_comments(&zip, part)?;
         if let Some(rid) = layout.drawing.take() {
-            let (pictures, skipped) = sheet_pictures(&zip, part, &rid, &layout.layout)?;
+            let (pictures, objects) = sheet_drawing(&zip, &types, part, &rid, &layout.layout)?;
             layout.layout.pictures = pictures;
-            if skipped > 0 {
-                notes.insert("Charts and shapes were not kept (pictures were)".into());
-            }
+            layout.layout.objects = objects.map(std::rc::Rc::new);
+        }
+        for r in raw_rels(&zip, part)? {
+            let t = r.rel_type.rsplit('/').next().unwrap_or("");
+            match t {
+                "pivotTable" => notes.insert("Pivot tables were not kept (the cells they showed were)".into()),
+                "ctrlProp" | "control" => notes.insert("Form controls and buttons were not kept".into()),
+                "slicer" | "timeline" => notes.insert("Slicers and timelines were not kept".into()),
+                _ => false,
+            };
+        }
+        if let Some(c) = layout.tab_color.take().and_then(|a| read_color(&a, &theme)) {
+            out.tab_colors.push((sheet.to_string(), c));
         }
         out.layouts.push((sheet.to_string(), layout));
         if !rules.is_empty() || protection.is_some() {
@@ -839,25 +863,85 @@ fn part_rels(zip: &ZipReader, part: &str) -> Result<BTreeMap<String, String>, St
     Ok(out)
 }
 
-/// The pictures of the drawing `rid` of the worksheet at `part`, and how
-/// many charts or shapes it also held.
-fn sheet_pictures(zip: &ZipReader, part: &str, rid: &str, layout: &SheetLayout) -> Result<(Vec<Picture>, usize), String> {
-    let Some(drawing) = part_rels(zip, part)?.remove(rid) else { return Ok((Vec::new(), 0)) };
-    let Some(src) = zip.read_text(&drawing)? else { return Ok((Vec::new(), 0)) };
-    let (found, skipped) = read_drawing(&src);
-    let rels = part_rels(zip, &drawing)?;
-    let mut media = HashMap::new();
-    for p in &found {
-        if media.contains_key(&p.embed) {
-            continue;
-        }
-        if let Some(target) = rels.get(&p.embed)
-            && let Some(bytes) = zip.read(target)?
+/// Workbook relationship types kept as they are (by their last segment).
+const KEPT_WORKBOOK_PARTS: &[&str] = &["theme", "customXml"];
+
+/// Macros, theme, custom XML, ribbon customisations and document properties.
+fn read_package(zip: &ZipReader, types: &ContentTypes, kept: &mut KeptPackage, notes: &mut BTreeSet<String>) -> Result<(), String> {
+    for r in raw_rels(zip, "")? {
+        let t = r.rel_type.as_str();
+        let keep = t.ends_with("/metadata/core-properties") || t.ends_with("/custom-properties") || t.contains("/ui/extensibility");
+        if keep && !r.external
+            && let Some(set) = collect_set(zip, types, &r.target)?
         {
-            media.insert(p.embed.clone(), bytes);
+            kept.package_parts.push((r.rel_type, set));
         }
     }
-    Ok((place_pictures(found, &media, layout), skipped))
+    for r in raw_rels(zip, "xl/workbook.xml")? {
+        if r.external {
+            continue;
+        }
+        let last = r.rel_type.rsplit('/').next().unwrap_or("");
+        if last == "vbaProject" {
+            if let Some(set) = collect_set(zip, types, &r.target)? {
+                kept.vba = Some((r.rel_type, set));
+            }
+        } else if KEPT_WORKBOOK_PARTS.contains(&last) {
+            if let Some(set) = collect_set(zip, types, &r.target)? {
+                kept.workbook_parts.push((r.rel_type, set));
+            }
+        } else if last == "pivotCacheDefinition" {
+            notes.insert("Pivot tables were not kept (the cells they showed were)".into());
+        } else if last == "externalLink" {
+            notes.insert("Links to other workbooks were not kept (their last values were)".into());
+        } else if last == "slicerCache" || last == "timelineCache" {
+            notes.insert("Slicers and timelines were not kept".into());
+        }
+    }
+    Ok(())
+}
+
+/// The pictures of the drawing `rid` of the worksheet at `part`, and its
+/// other objects (charts, shapes), which are kept unchanged.
+fn sheet_drawing(
+    zip: &ZipReader,
+    types: &ContentTypes,
+    part: &str,
+    rid: &str,
+    layout: &SheetLayout,
+) -> Result<(Vec<Picture>, Option<KeptObjects>), String> {
+    let Some(drawing) = part_rels(zip, part)?.remove(rid) else { return Ok((Vec::new(), None)) };
+    let Some(src) = zip.read_text(&drawing)? else { return Ok((Vec::new(), None)) };
+    let rels = part_rels(zip, &drawing)?;
+    let mut media = HashMap::new();
+    let mut found = Vec::new();
+    // Each anchor holding one picture PotatoSheet can show becomes a
+    // picture; everything else is kept as it is.
+    let mut is_picture = |anchor: &str| -> bool {
+        let (mut pics, _) = read_drawing(anchor);
+        if pics.len() != 1 {
+            return false;
+        }
+        let p = pics.remove(0);
+        let bytes = match media.get(&p.embed) {
+            Some(b) => Some(b),
+            None => match rels.get(&p.embed).and_then(|t| zip.read(t).ok().flatten()) {
+                Some(b) => {
+                    media.insert(p.embed.clone(), b);
+                    media.get(&p.embed)
+                }
+                None => None,
+            },
+        };
+        if bytes.is_some_and(|b| crate::model::layout::ImageKind::sniff(b).is_some()) {
+            found.push(p);
+            true
+        } else {
+            false
+        }
+    };
+    let objects = xlsx_keep::read_objects(zip, types, &drawing, &src, &mut is_picture)?;
+    Ok((place_pictures(found, &media, layout), objects))
 }
 
 /// The notes of the worksheet stored at `part`, found through its
