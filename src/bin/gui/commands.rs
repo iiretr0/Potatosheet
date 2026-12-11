@@ -115,6 +115,7 @@ pub enum Cmd {
     ResetPictureSize,
     InsertChart,
     EditChart,
+    RunScript,
     // Insert
     InsertSheet,
     DuplicateSheet,
@@ -293,6 +294,7 @@ impl Cmd {
             ResetPictureSize => i("Reset Size", Icon::Picture, "The picture's own size again.", "", "image original"),
             InsertChart => i("Chart", Icon::Chart, "Chart the selected data: column, bar, line, area, pie or scatter.", "Alt+F1", "graph plot visualize insert"),
             EditChart => i("Edit Chart", Icon::Chart, "Change the selected chart's type, data, title or legend.", "", "graph plot"),
+            RunScript => i("Run Script", Icon::Script, "Automate the workbook with a short script. Scripts change cells only: no files, network or programs.", "", "macro automate code rhai program vba"),
             InsertSheet => i("New Sheet", Icon::Sheet, "Add a worksheet.", "Shift+F11", "worksheet tab add insert"),
             DuplicateSheet => i("Duplicate Sheet", Icon::SheetDuplicate, "Copy this sheet.", "", "worksheet copy"),
             DeleteSheet => i("Delete Sheet", Icon::Delete, "Delete this sheet.", "", "worksheet remove"),
@@ -372,7 +374,7 @@ impl Cmd {
             AlignMiddle, AlignBottom, WrapText, MergeCenter, MergeCells, Unmerge, IndentMore, IndentLess, Currency, Percent,
             Comma, MoreDecimals, FewerDecimals, ClearFormats, ClearAll, FormatPainter, FormatCells, InsertRows, InsertCols,
             DeleteRows, DeleteCols, ColumnWidth, RowHeight, AutoFitRow, HideCols, UnhideCols, FreezePanes, FreezeTopRow,
-            FreezeFirstCol, InsertPicture, DeletePicture, BringToFront, SendToBack, ResetPictureSize, InsertChart, EditChart,
+            FreezeFirstCol, InsertPicture, DeletePicture, BringToFront, SendToBack, ResetPictureSize, InsertChart, EditChart, RunScript,
             Gridlines, Headings, FormulaBarShown, ZoomIn, ZoomOut, Zoom100, ZoomSelection, FitColumn, ResetWidths, HideRows,
             UnhideRows, ToggleRibbon, Fullscreen, Shortcuts, About,
         ];
@@ -409,6 +411,7 @@ impl PotatoApp {
             Cmd::DeleteSheet | Cmd::HideSheet => s.workbook.visible_sheet_names().len() > 1,
             Cmd::DeletePicture | Cmd::BringToFront | Cmd::SendToBack | Cmd::ResetPictureSize => self.picture_sel.is_some(),
             Cmd::EditChart => self.selected_chart().is_some(),
+            Cmd::RunScript => cfg!(feature = "scripting"),
             Cmd::Unmerge => {
                 let (c, r) = s.cursor();
                 s.merge_at(c, r).is_some()
@@ -707,6 +710,7 @@ impl PotatoApp {
                 }
             }
             Cmd::InsertChart => self.open_data_dialog(|s| DataDialog::Chart(super::charts::ChartDialog::insert(s))),
+            Cmd::RunScript => self.open_data_dialog(|_| DataDialog::Script(super::script_dialog::ScriptDialog::new())),
             Cmd::EditChart => {
                 if let Some(i) = self.selected_chart()
                     && let Some(d) = super::charts::ChartDialog::edit(&self.state, i)

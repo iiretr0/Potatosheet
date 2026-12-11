@@ -133,6 +133,7 @@ pub enum Icon {
     Brush,
     Picture,
     Chart,
+    Script,
     Freeze,
     InsertRows,
     InsertCols,
@@ -916,6 +917,11 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, ink: Ink) {
             p.fill(7.0, 4.0, 2.6, 10.0, g);
             p.fill(11.0, 6.5, 2.6, 7.5, am);
             p.thick(&[(1.5, 1.5), (1.5, 14.5), (14.5, 14.5)], fg, 1.2);
+        }
+        Icon::Script => {
+            p.thick(&[(5.0, 3.5), (1.5, 8.0), (5.0, 12.5)], fg, 1.4);
+            p.thick(&[(11.0, 3.5), (14.5, 8.0), (11.0, 12.5)], fg, 1.4);
+            p.thick(&[(9.2, 2.5), (6.8, 13.5)], b, 1.4);
         }
         Icon::Freeze => {
             p.grid(1.5, 1.5, 13.0, 13.0, 3, 3, i);

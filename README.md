@@ -52,6 +52,8 @@ PotatoSheet is an open source, lightweight spreadsheet app written entirely in R
 | `FUZZYMATCH` / `FUZZYSCORE` | Find the closest text match despite typos and different spellings. |
 | `:why` / **Error Origin** | Follows an error back to the cell it starts in and explains the chain, e.g. `#DIV/0! comes from B1: =10/A1 gives #DIV/0! (via D1 ← C1 ← B1)`. |
 | Snapshot diff | Compare the workbook with any earlier snapshot or file, step through the changes, and write a report sheet. |
+| Scripts | Automate a workbook with short [Rhai](https://rhai.rs) scripts (**Formulas → Run Script**, or `potatosheet run`). Unlike VBA, a script can only touch the workbook: no files, network or programs, and a script that runs too long is stopped. |
+| Command line and git | `calc`, `convert`, `diff`, `check` and `cat` run without a window, and `git diff` can show spreadsheet changes cell by cell. |
 | Terminal UI | A full spreadsheet in your terminal, over SSH included. |
 
 ## Getting started
@@ -200,6 +202,36 @@ The [`configs/`](configs) folder has files to use as they are or to copy and cha
 
 Shortcut names are the command names the app shows (in the ribbon, menus and title-bar search). `Ctrl` means `Cmd` on macOS, and `Control` is the real Control key. Your shortcuts win over the built-in ones, and **F1** lists them.
 
+## Scripts
+
+**Formulas → Run Script** opens a script window. A run is one step, so Undo reverts all of it, and if the script stops with an error the workbook is left as it was.
+
+```rust
+// Flag big orders and total them.
+let total = 0.0;
+for row in 2..=last_row() {
+    let amount = cell_at(row, 3);         // row 2, column C (both count from 1)
+    if amount > 1000 {
+        set_at(row, 4, "big");
+        total += amount;
+    }
+}
+set("F1", total);
+set("F2", "=SUM(C:C)");                    // text starting with = is a formula
+print(`Big orders: ${total}`);
+```
+
+| Function | Does |
+| --- | --- |
+| `cell("B2")`, `cell("Data!B2")`, `cell_at(row, col)` | read a value (numbers, text, `true`/`false`, `()` when empty) |
+| `formula("B2")` | what is typed in a cell |
+| `set("B2", v)`, `set("A1:A9", v)`, `set_at(row, col, v)`, `clear("A1:C9")` | write cells |
+| `range("A1:C9")`, `set_range("A1", [[1, 2], [3, 4]])` | read or write a block as rows |
+| `last_row()`, `last_col()`, `address(row, col)` | the used area, and `B2`-style names |
+| `sheet()`, `sheets()`, `use_sheet(name)`, `add_sheet(name)`, `rename_sheet(old, new)` | sheets |
+
+Writes are batched and recalculated once before the next read, so loops over thousands of cells stay fast. From a shell, `potatosheet run book.xlsx tidy.rhai --save tidy.xlsx` does the same thing. To build without scripts, which saves about 1.7 MB, use `cargo build --release --no-default-features`.
+
 ## Command line
 
 The terminal app can also run single commands with no window, for scripts, CI and git:
@@ -211,6 +243,7 @@ potatosheet convert budget.xlsx budget.csv --values       # any supported format
 potatosheet diff last-month.xlsx this-month.xlsx          # changed cells, rows, sheets and names
 potatosheet check budget.xlsx                             # opens, saves and checks the file's structure
 potatosheet cat budget.xlsx                               # every cell as text
+potatosheet run budget.xlsx tidy.rhai --save tidy.xlsx    # run a script
 ```
 
 `diff` and `check` exit with code 1 when they find something, so they work in scripts and CI.

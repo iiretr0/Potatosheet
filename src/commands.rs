@@ -21,7 +21,7 @@ use crate::model::chart::parse_area;
 use crate::model::{CellInput, ParseRules, Workbook};
 
 /// The command names, so the terminal app can tell them from file names.
-pub const NAMES: [&str; 5] = ["calc", "convert", "diff", "cat", "check"];
+pub const NAMES: [&str; 6] = ["calc", "convert", "diff", "cat", "check", "run"];
 
 pub const HELP: &str = "\
 Commands (no window opens):
@@ -41,6 +41,10 @@ Commands (no window opens):
           *.xlsx diff=potatosheet
       and run once:
           git config diff.potatosheet.textconv \"potatosheet cat\"
+  run <file> <script.rhai> [--sheet S] [--save OUT]
+      Run a script on the workbook and print what it prints. Scripts read
+      and change cells only: no files, network or programs. Without --save
+      nothing is written.
   check <file>...
       Open each file, save it to memory, and report anything that would be
       lost or that makes the file unsound. Exit code 1 when something is.
@@ -283,6 +287,47 @@ fn check(args: &[String], out: &mut dyn Write) -> Result<i32, String> {
     Ok(code)
 }
 
+#[cfg(feature = "scripting")]
+fn run_script(args: &[String], out: &mut dyn Write) -> Result<i32, String> {
+    let mut files = Vec::new();
+    let mut sheet = None;
+    let mut save_to = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--sheet" => sheet = Some(it.next().cloned().ok_or("--sheet needs a name")?),
+            "--save" => save_to = Some(PathBuf::from(it.next().ok_or("--save needs a file")?)),
+            s if s.starts_with("--") => return Err(format!("run does not know '{}'", s)),
+            f => files.push(PathBuf::from(f)),
+        }
+    }
+    let [book, script] = files.as_slice() else {
+        return Err("run needs a workbook and a script: potatosheet run book.xlsx tidy.rhai".into());
+    };
+    let source = std::fs::read_to_string(script).map_err(|e| format!("Cannot read {}: {}", script.display(), e))?;
+    let mut wb = open(book)?;
+    let sheet = match sheet {
+        Some(s) if wb.has_sheet(&s) => s,
+        Some(s) => return Err(format!("There is no sheet named '{}'", s)),
+        None => wb.sheet_names()[0].clone(),
+    };
+    let done = crate::script::run(&mut wb, &sheet, &source)?;
+    for line in &done.printed {
+        writeln!(out, "{}", line).map_err(|e| e.to_string())?;
+    }
+    if let Some(path) = save_to {
+        for n in save(&wb, &sheet, &path, ExportMode::Raw)?.notes {
+            eprintln!("{}", n);
+        }
+    }
+    Ok(0)
+}
+
+#[cfg(not(feature = "scripting"))]
+fn run_script(_: &[String], _: &mut dyn Write) -> Result<i32, String> {
+    Err("This copy of PotatoSheet was built without scripts (the scripting feature)".into())
+}
+
 /// Run command `name` with its arguments.
 pub fn run(name: &str, args: &[String], out: &mut dyn Write) -> Result<i32, String> {
     match name {
@@ -295,6 +340,7 @@ pub fn run(name: &str, args: &[String], out: &mut dyn Write) -> Result<i32, Stri
             Ok(0)
         }
         "check" => check(args, out),
+        "run" => run_script(args, out),
         other => Err(format!("Unknown command '{}'", other)),
     }
 }
@@ -369,6 +415,20 @@ mod tests {
         let bad = dir.join("bad.xlsx");
         std::fs::write(&bad, b"not a spreadsheet").unwrap();
         assert_eq!(run_to_string("check", &s(&[&bad.to_string_lossy()])).0, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "scripting")]
+    #[test]
+    fn run_runs_scripts() {
+        let dir = scratch("run");
+        let path = book(&dir);
+        let script = dir.join("double.rhai");
+        std::fs::write(&script, "set(\"B1\", cell(\"B1\") * 2); print(cell(\"B3\"));").unwrap();
+        let out = dir.join("out.xlsx");
+        let (_, text) = run_to_string("run", &s(&[&path.to_string_lossy(), &script.to_string_lossy(), "--save", &out.to_string_lossy()]));
+        assert_eq!(text, "60\n");
+        assert_eq!(open(&out).unwrap().value("Sheet1", 1, 0).display(), "20");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

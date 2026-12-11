@@ -3,6 +3,8 @@ pub mod backup;
 pub mod bidi;
 pub mod cli;
 pub mod commands;
+#[cfg(feature = "scripting")]
+pub mod script;
 pub mod formula;
 pub mod io;
 pub mod model;

@@ -682,7 +682,7 @@ pub(crate) fn binary(op: BinOp, a: &Value, b: &Value) -> Value {
         BinOp::Div => num(|x, y| if y == 0.0 { Err(ErrorKind::Div0) } else { Ok(x / y) }),
         BinOp::Pow => num(power),
         BinOp::Concat => match (to_text(a), to_text(b)) {
-            (Ok(x), Ok(y)) => Value::Text(x + &y),
+            (Ok(x), Ok(y)) => Value::Text(x + y.as_str()),
             (Err(e), _) | (_, Err(e)) => Value::Error(e),
         },
         BinOp::Eq => cmp(|o| o == Ordering::Equal),

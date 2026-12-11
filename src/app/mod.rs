@@ -1320,6 +1320,25 @@ impl AppState {
         Ok(())
     }
 
+    /// Run a script on the workbook, starting on the current sheet, as one
+    /// undoable step. On an error nothing changes.
+    #[cfg(feature = "scripting")]
+    pub fn run_script(&mut self, source: &str) -> Result<crate::script::ScriptRun, String> {
+        let mut trial = self.workbook.clone();
+        let done = crate::script::run(&mut trial, &self.sheet_name, source)?;
+        if done.changed {
+            self.book_step("Ran script", move |wb| {
+                *wb = trial;
+                Ok(())
+            })?;
+            if !self.workbook.has_sheet(&self.sheet_name) {
+                self.show_some_visible_sheet();
+            }
+        }
+        self.status_message = if done.changed { "Ran script".into() } else { "Script ran (no changes)".into() };
+        Ok(done)
+    }
+
     fn show_some_visible_sheet(&mut self) {
         if let Some(first) = self.workbook.visible_sheet_names().into_iter().next() {
             let _ = self.switch_sheet(&first);
@@ -2400,5 +2419,22 @@ mod tests {
                 ("Sum", "3,000".to_string())
             ]
         );
+    }
+}
+
+#[cfg(all(test, feature = "scripting"))]
+mod script_tests {
+    use super::*;
+
+    #[test]
+    fn a_script_is_one_undo_step_and_errors_change_nothing() {
+        let mut st = AppState::new(Workbook::new(), "Sheet1".to_string());
+        st.workbook.set_cell(&st.sheet_name.clone(), 0, 0, CellInput::Number(1.0)).unwrap();
+        st.run_script("for r in 1..=3 { set_at(r, 2, r * 10); }").unwrap();
+        assert_eq!(st.workbook.value(&st.sheet_name, 1, 2), crate::formula::value::Value::Number(30.0));
+        assert!(st.run_script("set(\"A1\", 5); let x = undefined_thing;").is_err());
+        assert_eq!(st.workbook.value(&st.sheet_name, 0, 0), crate::formula::value::Value::Number(1.0));
+        st.undo();
+        assert_eq!(st.workbook.value(&st.sheet_name, 1, 2), crate::formula::value::Value::Empty);
     }
 }

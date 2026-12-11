@@ -294,7 +294,7 @@ impl Workbook {
                 loop {
                     let suffix = format!(" ({})", n);
                     let room = 31 - suffix.chars().count();
-                    let candidate: String = src_name.chars().take(room).collect::<String>() + &suffix;
+                    let candidate: String = src_name.chars().take(room).collect::<String>() + suffix.as_str();
                     if !self.has_sheet(&candidate) {
                         break candidate;
                     }

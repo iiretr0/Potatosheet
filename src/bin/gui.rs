@@ -31,6 +31,8 @@ mod grid;
 mod custom;
 #[path = "gui/charts.rs"]
 mod charts;
+#[path = "gui/script_dialog.rs"]
+mod script_dialog;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

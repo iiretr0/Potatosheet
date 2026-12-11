@@ -1023,6 +1023,9 @@ impl PotatoApp {
             });
             stack(ui, |ui| self.small(ui, pal, Cmd::CircularRefs, ctx));
         });
+        group(ui, pal, "Automate", |ui| {
+            self.big(ui, pal, Cmd::RunScript, ctx);
+        });
     }
 
     fn tab_data(&mut self, ui: &mut Ui, pal: &Palette, ctx: &egui::Context) {

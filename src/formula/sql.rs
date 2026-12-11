@@ -1421,7 +1421,7 @@ fn binary(op: Op, x: &Value, y: &Value) -> Value {
         Op::Div => Value::Number(a / b),
         Op::Mod if b == 0.0 => Value::Empty,
         Op::Mod => Value::Number(a % b),
-        Op::Concat => Value::Text(text_of(x) + &text_of(y)),
+        Op::Concat => Value::Text(text_of(x) + text_of(y).as_str()),
         Op::Eq => Value::Bool(cmp(x, y) == Ordering::Equal),
         Op::Ne => Value::Bool(cmp(x, y) != Ordering::Equal),
         Op::Lt => Value::Bool(cmp(x, y) == Ordering::Less),
