@@ -46,9 +46,20 @@ impl PartSet {
     }
 }
 
+/// How another program's chart looks, for drawing it on the grid (the
+/// chart itself is kept unchanged). Corners are (col, col offset, row, row
+/// offset) in pixels at 100%.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartPreview {
+    pub spec: crate::model::chart::ChartSpec,
+    pub from: (u32, f32, u32, f32),
+    pub to: Option<(u32, f32, u32, f32)>,
+    pub size: Option<(f32, f32)>,
+}
+
 /// Drawing objects of one sheet that are not pictures: charts, shapes,
 /// text boxes, connectors, groups and anything newer.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct KeptObjects {
     /// Each top-level element of the drawing part (usually an anchor), as XML.
     pub anchors: Vec<String>,
@@ -63,11 +74,16 @@ pub struct KeptObjects {
     pub parts: PartSet,
     /// The largest shape id in the anchors, so pictures get other ids.
     pub max_shape_id: u32,
+    /// The charts among them that PotatoSheet can draw.
+    pub previews: Vec<ChartPreview>,
 }
 
 impl KeptObjects {
     /// Rename sheet `old` to `new` in the cell ranges charts plot.
     pub fn rename_sheet(&mut self, old: &str, new: &str) {
+        for p in &mut self.previews {
+            p.spec.rename_sheet(old, new);
+        }
         for part in &mut self.parts.parts {
             if !part.content_type.contains("drawingml.chart") {
                 continue;
@@ -117,7 +133,7 @@ fn escape(s: &str) -> String {
 
 /// Rename a sheet inside one formula: `Old!A1` and `'Old'!A1` (case
 /// ignored) become references to `new`.
-fn rename_in_formula(f: &str, old: &str, new: &str) -> String {
+pub fn rename_in_formula(f: &str, old: &str, new: &str) -> String {
     let new_ref = format!("{}!", quoted_sheet(new));
     let quoted = format!("'{}'!", old.replace('\'', "''")).to_lowercase();
     let plain = format!("{}!", old).to_lowercase();

@@ -187,16 +187,23 @@ impl Workbook {
         for name in &mut self.names {
             rename_sheet_in(&mut name.formula, &old_name, &new);
         }
-        // Charts kept from the file plot ranges by sheet name.
+        // Charts plot ranges by sheet name.
         for sheet in self.sheets.values_mut() {
-            if let Some(objects) = sheet.layout().objects.clone() {
-                let mut layout = sheet.layout().clone();
-                let mut changed = (*objects).clone();
+            let mut layout = sheet.layout().clone();
+            if let Some(objects) = &layout.objects {
+                let mut changed = (**objects).clone();
                 changed.rename_sheet(&old_name, &new);
-                if changed != *objects {
-                    layout.objects = Some(std::rc::Rc::new(changed));
-                    sheet.set_layout(layout);
+                layout.objects = Some(std::rc::Rc::new(changed));
+            }
+            for pic in &mut layout.pictures {
+                if let Some(spec) = &pic.chart {
+                    let mut changed = (**spec).clone();
+                    changed.rename_sheet(&old_name, &new);
+                    pic.chart = Some(std::rc::Rc::new(changed));
                 }
+            }
+            if layout != *sheet.layout() {
+                sheet.set_layout(layout);
             }
         }
         self.sheets.get_mut(&id).expect("sheet exists").set_name(new);

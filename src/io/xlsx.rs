@@ -18,6 +18,7 @@ use crate::formula::dialect::excel_file_function;
 use crate::formula::parser::parse_formula;
 use crate::formula::value::{ErrorKind, Value};
 use crate::io::xml;
+use crate::io::xlsx_chart;
 use crate::io::xlsx_keep::{rel_xml, KeptWriter};
 use crate::io::xlsx_layout::{self, XfTable};
 use crate::io::xlsx_review;
@@ -381,17 +382,26 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
                 None => out.push_str(&drawing),
             }
             let first_id = layout.objects.as_ref().map_or(0, |o| o.max_shape_id) + 2;
-            let (mut xml, mut drels) = xlsx_layout::drawing_xml(&layout.pictures, image_no, first_id);
+            let mut targets = Vec::with_capacity(layout.pictures.len());
+            for p in &layout.pictures {
+                if let Some(spec) = &p.chart {
+                    let path = kept.numbered("xl/charts/chart", ".xml");
+                    zip.add(&path, xlsx_chart::chart_xml(spec, wb).as_bytes())?;
+                    kept.types.push((path.clone(), xlsx_chart::CHART_TYPE.to_string()));
+                    targets.push(format!("../charts/{}", path.rsplit('/').next().unwrap_or_default()));
+                } else {
+                    zip.add(&format!("xl/media/image{}.{}", image_no, p.kind.extension()), &p.data)?;
+                    targets.push(format!("../media/image{}.{}", image_no, p.kind.extension()));
+                    image_no += 1;
+                    if !image_kinds.contains(&p.kind.extension()) {
+                        image_kinds.push(p.kind.extension());
+                    }
+                }
+            }
+            let (mut xml, mut drels) = xlsx_layout::drawing_xml(&layout.pictures, &targets, first_id);
             if let Some(objects) = &layout.objects {
                 let path = format!("xl/drawings/drawing{}.xml", i + 1);
                 kept.merge_drawing(&mut zip, objects, &path, &mut xml, &mut drels)?;
-            }
-            for p in &layout.pictures {
-                zip.add(&format!("xl/media/image{}.{}", image_no, p.kind.extension()), &p.data)?;
-                image_no += 1;
-                if !image_kinds.contains(&p.kind.extension()) {
-                    image_kinds.push(p.kind.extension());
-                }
             }
             zip_later(&mut sheet_parts, format!("xl/drawings/drawing{}.xml", i + 1), xml);
             zip_later(&mut sheet_parts, format!("xl/drawings/_rels/drawing{}.xml.rels", i + 1), drels);

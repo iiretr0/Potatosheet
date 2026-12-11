@@ -900,6 +900,7 @@ impl PotatoApp {
                 app.item(ui, pal, Cmd::InsertCols, ctx);
                 app.item_as(ui, pal, Cmd::InsertSheet, "Insert Sheet", ctx);
                 app.item_as(ui, pal, Cmd::InsertPicture, "Insert Picture…", ctx);
+                app.item_as(ui, pal, Cmd::InsertChart, "Insert Chart…", ctx);
                 app.item_as(ui, pal, Cmd::InsertFunction, "Insert Function…", ctx);
                 app.item_as(ui, pal, Cmd::CreateTable, "Insert Table…", ctx);
                 app.item_as(ui, pal, Cmd::NewNote, "Insert Note…", ctx);
@@ -942,6 +943,9 @@ impl PotatoApp {
         group(ui, pal, "Tables", |ui| {
             self.big(ui, pal, Cmd::PivotTable, ctx);
             self.big(ui, pal, Cmd::CreateTable, ctx);
+        });
+        group(ui, pal, "Charts", |ui| {
+            self.big(ui, pal, Cmd::InsertChart, ctx);
         });
         group(ui, pal, "Illustrations", |ui| {
             self.big(ui, pal, Cmd::InsertPicture, ctx);

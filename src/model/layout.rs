@@ -475,9 +475,29 @@ pub struct Picture {
     pub offset: (f32, f32),
     /// Size in pixels at 100%.
     pub size: (f32, f32),
+    /// Set when this is a chart rather than an image (`data` is then empty).
+    pub chart: Option<Rc<crate::model::chart::ChartSpec>>,
 }
 
 impl Picture {
+    /// A chart floating over the cells at `anchor`.
+    pub fn chart(name: &str, spec: crate::model::chart::ChartSpec, anchor: (u32, u32)) -> Picture {
+        Picture {
+            name: name.to_string(),
+            description: String::new(),
+            kind: ImageKind::Png,
+            data: Rc::from(Vec::new()),
+            anchor,
+            offset: (0.0, 0.0),
+            size: (480.0, 288.0),
+            chart: Some(Rc::new(spec)),
+        }
+    }
+
+    pub fn is_chart(&self) -> bool {
+        self.chart.is_some()
+    }
+
     /// A picture from image bytes at its natural size (scaled down to fit
     /// `max` pixels), or why it cannot be used.
     pub fn from_bytes(name: &str, data: Vec<u8>, anchor: (u32, u32), max: f32) -> Result<Picture, String> {
@@ -493,6 +513,7 @@ impl Picture {
             anchor,
             offset: (0.0, 0.0),
             size: ((w * scale).round().max(1.0), (h * scale).round().max(1.0)),
+            chart: None,
         })
     }
 }
@@ -537,6 +558,11 @@ impl SheetLayout {
     }
 
     /// A name for a new picture: "Picture N" with the first free N.
+    pub fn next_chart_name(&self) -> String {
+        let n = (1..).find(|n| !self.pictures.iter().any(|p| p.name == format!("Chart {}", n))).unwrap_or(1);
+        format!("Chart {}", n)
+    }
+
     pub fn next_picture_name(&self) -> String {
         let n = (1..).find(|n| !self.pictures.iter().any(|p| p.name == format!("Picture {}", n))).unwrap_or(1);
         format!("Picture {}", n)

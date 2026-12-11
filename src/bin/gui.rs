@@ -29,6 +29,8 @@ mod templates;
 mod grid;
 #[path = "gui/custom.rs"]
 mod custom;
+#[path = "gui/charts.rs"]
+mod charts;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -535,6 +537,9 @@ struct PotatoApp {
     picture_preview: Option<(usize, potatosheet::model::Picture)>,
     /// The right-click menu is for the picture, not the cells.
     picture_menu: bool,
+    /// What each chart on screen plots, by the address of its spec, with
+    /// the workbook generation it was read at.
+    chart_cache: HashMap<usize, (u64, std::rc::Rc<Vec<potatosheet::model::chart::SeriesData>>)>,
     /// Decoded pictures, by the address of their bytes (kept alive here).
     textures: HashMap<usize, (std::rc::Rc<[u8]>, Option<TextureHandle>)>,
     /// A column or row being resized, as it would be.
@@ -611,6 +616,7 @@ impl PotatoApp {
             picture_preview: None,
             picture_menu: false,
             textures: HashMap::new(),
+            chart_cache: HashMap::new(),
             size_preview: None,
             format_painter: None,
             font_color_pick: [255, 0, 0],
@@ -916,7 +922,7 @@ impl PotatoApp {
                     }
                 }
             }
-            let bindings: [(Modifiers, Key, Cmd); 17] = [
+            let bindings: [(Modifiers, Key, Cmd); 18] = [
                 (cmd | shift, Key::S, Cmd::SaveAs),
                 (cmd, Key::S, Cmd::Save),
                 (cmd, Key::O, Cmd::Open),
@@ -931,6 +937,7 @@ impl PotatoApp {
                 (shift, Key::F3, Cmd::InsertFunction),
                 (cmd, Key::F3, Cmd::NameManager),
                 (shift, Key::F11, Cmd::InsertSheet),
+                (Modifiers::ALT, Key::F1, Cmd::InsertChart),
                 (ctrl, Key::Backtick, Cmd::ShowFormulas),
                 (cmd, Key::T, Cmd::CreateTable),
                 (cmd | shift, Key::L, Cmd::Filter),

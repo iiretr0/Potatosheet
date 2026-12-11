@@ -13,7 +13,9 @@ use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::{Galley, Painter};
 use potatosheet::model::layout::{Borders, CellFormat, Edge, HAlign, LineStyle, VAlign};
 use potatosheet::model::rules::{CellStyle, Note};
+use potatosheet::model::chart::{ChartSpec, SeriesData};
 use potatosheet::model::Picture;
+use std::rc::Rc;
 
 use super::*;
 
@@ -600,6 +602,29 @@ impl PotatoApp {
         pics
     }
 
+    /// The selected picture, when it is a chart.
+    pub(super) fn selected_chart(&self) -> Option<usize> {
+        let i = self.picture_sel?;
+        self.state.workbook.layout(&self.state.sheet_name)?.pictures.get(i)?.is_chart().then_some(i)
+    }
+
+    /// What a chart plots, read again only when the workbook changed.
+    fn chart_data(&mut self, spec: &ChartSpec) -> Rc<Vec<SeriesData>> {
+        let key = spec as *const ChartSpec as usize;
+        let generation = self.state.workbook.generation();
+        if let Some((g, d)) = self.chart_cache.get(&key)
+            && *g == generation
+        {
+            return d.clone();
+        }
+        if self.chart_cache.len() > 64 {
+            self.chart_cache.clear();
+        }
+        let d = Rc::new(spec.data(&self.state.workbook));
+        self.chart_cache.insert(key, (generation, d.clone()));
+        d
+    }
+
     /// Put a picture file on the sheet at the active cell.
     pub(super) fn insert_picture_file(&mut self, path: &Path) -> Result<(), String> {
         let data = std::fs::read(path).map_err(|e| format!("Could not read '{}': {}", path.display(), e))?;
@@ -914,6 +939,13 @@ impl PotatoApp {
                 self.drag = Drag::Fill { source: Bounds { c0: h_c0, r0: h_r0, c1: h_c1, r1: h_r1 } };
                 self.fill_target = None;
             }
+        } else if resp.double_clicked()
+            && let Some((i, _)) = pic_hit
+            && pictures.get(i).is_some_and(Picture::is_chart)
+        {
+            self.picture_sel = Some(i);
+            let ctx = ui.ctx().clone();
+            self.run(Cmd::EditChart, &ctx);
         } else if resp.double_clicked() && pic_hit.is_none() {
             if let Some(p) = pointer.filter(|_| !on_button) {
                 let (c, r) = snap(cell_at(p));
@@ -1013,11 +1045,39 @@ impl PotatoApp {
                 self.invalid_cache = Some((self.state.sheet_name.clone(), generation, self.state.invalid_cells()));
             }
         }
-        // Decode the pictures on screen.
+        // Decode the pictures on screen, and read what the charts plot.
+        let on_screen = |r: Rect| r.intersects(viewport.translate(off));
         let textures: Vec<Option<TextureHandle>> = pictures
             .iter()
-            .map(|p| if pic_rect(p).intersects(viewport.translate(off)) { self.picture_texture(ui.ctx(), p) } else { None })
+            .map(|p| if !p.is_chart() && on_screen(pic_rect(p)) { self.picture_texture(ui.ctx(), p) } else { None })
             .collect();
+        let chart_data: Vec<Option<Rc<Vec<SeriesData>>>> = pictures
+            .iter()
+            .map(|p| p.chart.as_ref().filter(|_| on_screen(pic_rect(p))).map(|spec| self.chart_data(spec)))
+            .collect();
+        // Charts from other programs: drawn, kept as they are, not editable.
+        let corner = |(c, dx, r, dy): (u32, f32, u32, f32)| {
+            Pos2::new(geo.cols.left(c.min(geo.cols.n().saturating_sub(1))) + dx * zoom, geo.rows.top(geo.rows.disp(r)) + dy * zoom) + off
+        };
+        let previews: Vec<(Rect, Rc<Vec<SeriesData>>, ChartSpec)> = layout
+            .objects
+            .clone()
+            .map(|o| {
+                o.previews
+                    .iter()
+                    .filter_map(|p| {
+                        let min = corner(p.from);
+                        let max = match (p.to, p.size) {
+                            (Some(to), _) => corner(to),
+                            (None, Some((w, h))) => min + Vec2::new(w, h) * zoom,
+                            (None, None) => min + Vec2::new(480.0, 288.0) * zoom,
+                        };
+                        let r = Rect::from_min_max(min, max);
+                        (r.width() > 4.0 && r.height() > 4.0 && on_screen(r)).then(|| (r, self.chart_data(&p.spec), p.spec.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         // ================================================================ painting
         let this: &PotatoApp = self;
@@ -1270,18 +1330,22 @@ impl PotatoApp {
             painter.line_segment([Pos2::new(vis.left(), split.y - 0.5), Pos2::new(vis.right(), split.y - 0.5)], freeze_line);
         }
 
-        // Pictures float over the cells (and under the frozen panes).
+        // Pictures and charts float over the cells (and under the frozen panes).
         let pics_clip = painter.with_clip_rect(Rect::from_min_max(split, vis.max));
+        for (r, data, spec) in &previews {
+            charts::paint_chart(&pics_clip, *r, spec, data, pal, zoom);
+        }
         for (i, (pic, tex)) in pictures.iter().zip(&textures).enumerate() {
             let r = pic_rect(pic);
             if !r.intersects(vis) {
                 continue;
             }
-            match tex {
-                Some(t) => {
+            match (tex, &pic.chart, &chart_data[i]) {
+                (_, Some(spec), Some(data)) => charts::paint_chart(&pics_clip, r, spec, data, pal, zoom),
+                (Some(t), _, _) => {
                     pics_clip.image(t.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                 }
-                None => {
+                _ => {
                     pics_clip.rect_filled(r, 0.0, pal.header_bg);
                     pics_clip.rect_stroke(r, 0.0, Stroke::new(1.0, pal.border), StrokeKind::Inside);
                     pics_clip.text(r.center(), Align2::CENTER_CENTER, &pic.name, FontId::proportional(12.0), pal.header_text);
@@ -1496,6 +1560,10 @@ impl PotatoApp {
     }
 
     fn picture_context_menu(&mut self, ui: &mut egui::Ui, pal: &Palette, ctx: &egui::Context) {
+        if self.selected_chart().is_some() {
+            self.item(ui, pal, Cmd::EditChart, ctx);
+            ui.separator();
+        }
         self.item(ui, pal, Cmd::BringToFront, ctx);
         self.item(ui, pal, Cmd::SendToBack, ctx);
         ui.separator();

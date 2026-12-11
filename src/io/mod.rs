@@ -25,6 +25,7 @@ pub mod ods;
 pub mod spreadsheet;
 pub mod text;
 pub mod xlsx;
+mod xlsx_chart;
 mod xlsx_keep;
 mod xlsx_layout;
 mod xlsx_review;

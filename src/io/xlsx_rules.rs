@@ -22,6 +22,7 @@ use crate::model::rules::Note;
 use crate::model::Workbook;
 use super::xlsx_layout::{place_pictures, read_color, read_drawing, read_styles, read_theme, SheetRead};
 use crate::model::layout::{CellFormat, Picture, SheetLayout};
+use super::xlsx_chart;
 use super::xlsx_keep::{self, collect_set, raw_rels, ContentTypes};
 use crate::model::kept::{KeptObjects, KeptPackage};
 use super::xlsx_review::{read_cell_xfs, read_comments, read_sheet_protection, read_workbook_protection, CellLocks};
@@ -913,35 +914,64 @@ fn sheet_drawing(
     let Some(drawing) = part_rels(zip, part)?.remove(rid) else { return Ok((Vec::new(), None)) };
     let Some(src) = zip.read_text(&drawing)? else { return Ok((Vec::new(), None)) };
     let rels = part_rels(zip, &drawing)?;
-    let mut media = HashMap::new();
-    let mut found = Vec::new();
+    let mut media: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut shown: Vec<Picture> = Vec::new();
+    let mut previews = Vec::new();
     // Each anchor holding one picture PotatoSheet can show becomes a
-    // picture; everything else is kept as it is.
-    let mut is_picture = |anchor: &str| -> bool {
+    // picture, and each chart it wrote becomes an editable chart again;
+    // everything else is kept as it is (charts from other programs also
+    // get a preview).
+    let mut is_shown = |anchor: &str| -> bool {
+        if let Some(rid) = xlsx_chart::anchor_chart_rid(anchor) {
+            let Some(src) = rels.get(&rid).and_then(|t| zip.read_text(t).ok().flatten()) else { return false };
+            let Some((spec, ours)) = xlsx_chart::read_chart(&src) else { return false };
+            if !ours {
+                previews.extend(xlsx_chart::preview(spec, anchor));
+                return false;
+            }
+            let Some(((col, dx, row, dy), _, size)) = xlsx_chart::anchor_placement(anchor) else { return false };
+            let (name, description) = read_drawing_names(anchor);
+            let mut pic = Picture::chart(&name, spec, (col, row));
+            pic.description = description;
+            pic.offset = (dx, dy);
+            if let Some(size) = size.filter(|(w, h)| *w > 0.0 && *h > 0.0) {
+                pic.size = size;
+            }
+            shown.push(pic);
+            return true;
+        }
         let (mut pics, _) = read_drawing(anchor);
         if pics.len() != 1 {
             return false;
         }
         let p = pics.remove(0);
-        let bytes = match media.get(&p.embed) {
-            Some(b) => Some(b),
-            None => match rels.get(&p.embed).and_then(|t| zip.read(t).ok().flatten()) {
-                Some(b) => {
-                    media.insert(p.embed.clone(), b);
-                    media.get(&p.embed)
-                }
-                None => None,
-            },
-        };
-        if bytes.is_some_and(|b| crate::model::layout::ImageKind::sniff(b).is_some()) {
-            found.push(p);
-            true
-        } else {
-            false
+        if !media.contains_key(&p.embed)
+            && let Some(b) = rels.get(&p.embed).and_then(|t| zip.read(t).ok().flatten())
+        {
+            media.insert(p.embed.clone(), b);
         }
+        let placed = place_pictures(vec![p], &media, layout);
+        let ok = !placed.is_empty();
+        shown.extend(placed);
+        ok
     };
-    let objects = xlsx_keep::read_objects(zip, types, &drawing, &src, &mut is_picture)?;
-    Ok((place_pictures(found, &media, layout), objects))
+    let mut objects = xlsx_keep::read_objects(zip, types, &drawing, &src, &mut is_shown)?;
+    if let Some(o) = objects.as_mut() {
+        o.previews = previews;
+    }
+    Ok((shown, objects))
+}
+
+/// The `name` and `descr` of the first object in a drawing anchor.
+fn read_drawing_names(anchor: &str) -> (String, String) {
+    for ev in Reader::new(anchor) {
+        if let Event::Start { name, attrs } = ev
+            && name == "cNvPr"
+        {
+            return (get(&attrs, "name").unwrap_or("Chart").to_string(), get(&attrs, "descr").unwrap_or("").to_string());
+        }
+    }
+    ("Chart".to_string(), String::new())
 }
 
 /// The notes of the worksheet stored at `part`, found through its

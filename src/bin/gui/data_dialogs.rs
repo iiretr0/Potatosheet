@@ -914,6 +914,7 @@ pub enum DataDialog {
     Format(FormatDialog),
     Goal(GoalDialog),
     Pivot(PivotDialog),
+    Chart(super::charts::ChartDialog),
 }
 
 impl DataDialog {
@@ -927,6 +928,7 @@ impl DataDialog {
             DataDialog::Format(d) => d.show(state, ctx, pal),
             DataDialog::Goal(d) => d.show(state, ctx, pal),
             DataDialog::Pivot(d) => d.show(state, ctx, pal),
+            DataDialog::Chart(d) => d.show(state, ctx, pal),
         }
     }
 }

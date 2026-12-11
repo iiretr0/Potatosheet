@@ -259,3 +259,62 @@ fn problems_are_found() {
     assert_eq!(package_problems(&fs::read(&src).unwrap()), Vec::<String>::new());
     assert!(!package_problems(b"not a zip").is_empty());
 }
+
+#[test]
+fn charts_made_here_open_again_as_charts() {
+    use potatosheet::model::chart::{guess_chart, ChartKind};
+    use potatosheet::model::{CellInput, Picture};
+    let mut wb = Workbook::new();
+    for (r, row) in [["Month", "Sales", "Costs"], ["Jan", "10", "4"], ["Feb", "14", "6"], ["Mar", "9", "5"]].iter().enumerate() {
+        for (c, v) in row.iter().enumerate() {
+            wb.set_cell("Sheet1", c as u32, r as u32, CellInput::parse(v)).unwrap();
+        }
+    }
+    let b = Bounds { c0: 0, r0: 0, c1: 2, r1: 3 };
+    let mut layout = wb.layout("Sheet1").cloned().unwrap_or_default();
+    for (k, kind) in ChartKind::ALL.into_iter().enumerate() {
+        let mut spec = guess_chart(&wb, "Sheet1", b, kind).unwrap();
+        spec.title = Some(format!("{} chart", kind.label()));
+        let mut pic = Picture::chart(&format!("Chart {}", k + 1), spec, (4, (k * 16) as u32));
+        pic.size = (400.0, 240.0);
+        layout.pictures.push(pic);
+    }
+    wb.set_layout("Sheet1", layout.clone()).unwrap();
+
+    let dir = scratch("charts");
+    let path = dir.join("charts.xlsx");
+    save(&wb, "Sheet1", &path, ExportMode::Raw).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(package_problems(&bytes), Vec::<String>::new());
+    let zip = ZipReader::new(&bytes).unwrap();
+    let chart = String::from_utf8(part(&zip, "xl/charts/chart1.xml").unwrap()).unwrap();
+    assert!(chart.contains("<c:barChart><c:barDir val=\"col\"/>"), "{}", chart);
+    assert!(chart.contains("<c:f>Sheet1!$B$2:$B$4</c:f>"));
+    assert!(part(&zip, "xl/charts/chart6.xml").is_some());
+
+    let back = load(&path, &ParseRules::default()).unwrap().workbook;
+    let pics = &back.get_sheet("Sheet1").unwrap().layout().pictures;
+    assert_eq!(pics.len(), 6);
+    for (a, b) in pics.iter().zip(&layout.pictures) {
+        assert_eq!(a.chart, b.chart, "{}", b.name);
+        assert_eq!((a.name.as_str(), a.anchor, a.size), (b.name.as_str(), b.anchor, b.size));
+    }
+    assert!(back.get_sheet("Sheet1").unwrap().layout().objects.is_none(), "nothing left over as a kept object");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn charts_from_other_programs_get_a_preview() {
+    let src = manifest().join("tests/fixtures/kept_parts.xlsm");
+    let wb = load(&src, &ParseRules::default()).unwrap().workbook;
+    let objects = wb.get_sheet("Data").unwrap().layout().objects.clone().unwrap();
+    assert_eq!(objects.previews.len(), 1);
+    let p = &objects.previews[0];
+    assert_eq!(p.spec.series[0].values, "Data!$B$2:$B$4");
+    assert_eq!(p.spec.title.as_deref(), Some("Sales by quarter"));
+    assert_eq!(p.from, (3, 0.0, 1, 0.0));
+    assert_eq!(p.to, Some((10, 0.0, 16, 0.0)));
+    let data = p.spec.data(&wb);
+    assert_eq!(data[0].values, vec![Some(120.0), Some(150.0), Some(90.0)]);
+    assert_eq!(data[0].labels, vec!["Q1", "Q2", "Q3"]);
+}

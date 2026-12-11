@@ -606,6 +606,7 @@ pub(crate) fn place_pictures(found: Vec<DrawnPicture>, media: &HashMap<String, V
             anchor: (p.anchor.0.min(MAX_COL), p.anchor.1.min(MAX_ROW)),
             offset: p.offset,
             size,
+            chart: None,
         });
     }
     out
@@ -901,10 +902,11 @@ pub(crate) fn row_attrs(layout: &SheetLayout, formats: &SheetFormats, row: u32, 
     out
 }
 
-/// A drawing part placing the sheet's pictures, with its relationships.
-/// `first_image` numbers the media files and `first_id` the shapes;
-/// returns (drawing xml, rels xml).
-pub(crate) fn drawing_xml(pictures: &[Picture], first_image: usize, first_id: u32) -> (String, String) {
+/// A drawing part placing the sheet's pictures and charts, with its
+/// relationships. `targets` gives each one's image or chart part (relative
+/// to the drawing) and `first_id` numbers the shapes; returns (drawing
+/// xml, rels xml).
+pub(crate) fn drawing_xml(pictures: &[Picture], targets: &[String], first_id: u32) -> (String, String) {
     let emu = |px: f32| (f64::from(px) * EMU_PER_PX).round() as i64;
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" \
@@ -913,14 +915,19 @@ pub(crate) fn drawing_xml(pictures: &[Picture], first_image: usize, first_id: u3
     let mut rels = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
     );
-    for (k, p) in pictures.iter().enumerate() {
+    for (k, (p, target)) in pictures.iter().zip(targets).enumerate() {
         let rid = format!("rId{}", k + 1);
+        let id = first_id + k as u32;
+        if p.is_chart() {
+            let _ = write!(rels, "<Relationship Id=\"{}\" Type=\"{}\" Target=\"{}\"/>", rid, super::xlsx_chart::CHART_REL, xml::attr(target));
+            super::xlsx_chart::chart_anchor_xml(&mut out, p, id, &rid);
+            continue;
+        }
         let _ = write!(
             rels,
-            "<Relationship Id=\"{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/image{}.{}\"/>",
+            "<Relationship Id=\"{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"{}\"/>",
             rid,
-            first_image + k,
-            p.kind.extension()
+            xml::attr(target)
         );
         let (cx, cy) = (emu(p.size.0), emu(p.size.1));
         let _ = write!(
@@ -935,7 +942,7 @@ pub(crate) fn drawing_xml(pictures: &[Picture], first_image: usize, first_id: u3
             emu(p.offset.1),
             cx,
             cy,
-            first_id as usize + k,
+            id,
             xml::attr(&p.name),
             xml::attr(&p.description),
             rid,
@@ -1016,7 +1023,7 @@ mod tests {
         let mut p = Picture::from_bytes("Logo", png.clone(), (2, 5), 500.0).unwrap();
         p.offset = (3.0, 4.0);
         p.size = (80.0, 60.0);
-        let (xml, rels) = drawing_xml(std::slice::from_ref(&p), 1, 2);
+        let (xml, rels) = drawing_xml(std::slice::from_ref(&p), &["../media/image1.png".to_string()], 2);
         assert!(rels.contains("../media/image1.png"));
         let (found, skipped) = read_drawing(&xml);
         assert_eq!(skipped, 0);

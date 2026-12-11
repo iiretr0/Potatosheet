@@ -113,6 +113,8 @@ pub enum Cmd {
     BringToFront,
     SendToBack,
     ResetPictureSize,
+    InsertChart,
+    EditChart,
     // Insert
     InsertSheet,
     DuplicateSheet,
@@ -289,6 +291,8 @@ impl Cmd {
             BringToFront => i("Bring to Front", Icon::Picture, "Put the picture over the others.", "", "image order"),
             SendToBack => i("Send to Back", Icon::Picture, "Put the picture under the others.", "", "image order"),
             ResetPictureSize => i("Reset Size", Icon::Picture, "The picture's own size again.", "", "image original"),
+            InsertChart => i("Chart", Icon::Chart, "Chart the selected data: column, bar, line, area, pie or scatter.", "Alt+F1", "graph plot visualize insert"),
+            EditChart => i("Edit Chart", Icon::Chart, "Change the selected chart's type, data, title or legend.", "", "graph plot"),
             InsertSheet => i("New Sheet", Icon::Sheet, "Add a worksheet.", "Shift+F11", "worksheet tab add insert"),
             DuplicateSheet => i("Duplicate Sheet", Icon::SheetDuplicate, "Copy this sheet.", "", "worksheet copy"),
             DeleteSheet => i("Delete Sheet", Icon::Delete, "Delete this sheet.", "", "worksheet remove"),
@@ -368,7 +372,7 @@ impl Cmd {
             AlignMiddle, AlignBottom, WrapText, MergeCenter, MergeCells, Unmerge, IndentMore, IndentLess, Currency, Percent,
             Comma, MoreDecimals, FewerDecimals, ClearFormats, ClearAll, FormatPainter, FormatCells, InsertRows, InsertCols,
             DeleteRows, DeleteCols, ColumnWidth, RowHeight, AutoFitRow, HideCols, UnhideCols, FreezePanes, FreezeTopRow,
-            FreezeFirstCol, InsertPicture, DeletePicture, BringToFront, SendToBack, ResetPictureSize,
+            FreezeFirstCol, InsertPicture, DeletePicture, BringToFront, SendToBack, ResetPictureSize, InsertChart, EditChart,
             Gridlines, Headings, FormulaBarShown, ZoomIn, ZoomOut, Zoom100, ZoomSelection, FitColumn, ResetWidths, HideRows,
             UnhideRows, ToggleRibbon, Fullscreen, Shortcuts, About,
         ];
@@ -404,6 +408,7 @@ impl PotatoApp {
             Cmd::PrevChange | Cmd::NextChange | Cmd::ChangeReport | Cmd::CloseCompare => s.diff_view.is_some(),
             Cmd::DeleteSheet | Cmd::HideSheet => s.workbook.visible_sheet_names().len() > 1,
             Cmd::DeletePicture | Cmd::BringToFront | Cmd::SendToBack | Cmd::ResetPictureSize => self.picture_sel.is_some(),
+            Cmd::EditChart => self.selected_chart().is_some(),
             Cmd::Unmerge => {
                 let (c, r) = s.cursor();
                 s.merge_at(c, r).is_some()
@@ -689,10 +694,24 @@ impl PotatoApp {
             Cmd::ResetPictureSize => {
                 if let Some(i) = self.picture_sel
                     && let Some(mut pic) = self.state.layout_here().pictures.get(i).cloned()
-                    && let Some((w, h)) = pic.kind.dimensions(&pic.data)
                 {
-                    pic.size = (w as f32, h as f32);
-                    self.run_data(|s| s.update_picture(i, pic));
+                    let size = if pic.is_chart() {
+                        Some(potatosheet::model::Picture::chart("", Default::default(), (0, 0)).size)
+                    } else {
+                        pic.kind.dimensions(&pic.data).map(|(w, h)| (w as f32, h as f32))
+                    };
+                    if let Some(size) = size {
+                        pic.size = size;
+                        self.run_data(|s| s.update_picture(i, pic));
+                    }
+                }
+            }
+            Cmd::InsertChart => self.open_data_dialog(|s| DataDialog::Chart(super::charts::ChartDialog::insert(s))),
+            Cmd::EditChart => {
+                if let Some(i) = self.selected_chart()
+                    && let Some(d) = super::charts::ChartDialog::edit(&self.state, i)
+                {
+                    self.open_data_dialog(|_| DataDialog::Chart(d));
                 }
             }
             Cmd::InsertSheet => {

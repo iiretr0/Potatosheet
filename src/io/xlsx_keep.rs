@@ -345,7 +345,7 @@ pub(crate) fn read_objects(
         };
         rels.push(KeptRel { id: r.id, rel_type: r.rel_type, target });
     }
-    Ok(Some(KeptObjects { anchors, namespaces, ignorable, rels, parts, max_shape_id }))
+    Ok(Some(KeptObjects { anchors, namespaces, ignorable, rels, parts, max_shape_id, previews: Vec::new() }))
 }
 
 /// What is wrong with an Office archive's structure: duplicate entries,
@@ -453,6 +453,14 @@ pub(crate) fn rel_xml(out: &mut String, id: &str, rel_type: &str, target: &str, 
 }
 
 impl KeptWriter {
+    /// The first free `{prefix}{n}{suffix}` (`xl/charts/chart`, `.xml`).
+    pub(crate) fn numbered(&mut self, prefix: &str, suffix: &str) -> String {
+        (1..)
+            .map(|n| format!("{}{}{}", prefix, n, suffix))
+            .find(|p| self.used.insert(p.to_ascii_lowercase()))
+            .expect("a free name exists")
+    }
+
     /// Pick a free name for a part first stored at `original`.
     fn name_for(&mut self, original: &str) -> String {
         if !clashes_with_own(original) && self.used.insert(original.to_ascii_lowercase()) {

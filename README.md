@@ -33,9 +33,10 @@ PotatoSheet is an open source, lightweight spreadsheet app written entirely in R
 ## Highlights
 
 - **Two ways to work.** A desktop app with a full ribbon, File view and command search (egui) and a fast terminal UI with vim-style keys and `:` commands. Both use the same engine, undo history and settings.
-- **Real files.** Opens `.xlsx`, `.xlsm`, `.xls`, `.xlsb`, `.ods`, `.csv`, `.tsv`, `.txt` and `.json`. Saves `.xlsx`, `.ods`, `.csv`, `.tsv` and `.json`. Excel files keep their formulas, cell formatting, column widths and row heights, merged cells, frozen panes, pictures, names, tables, filters, validation, conditional formats, notes and protection, both when they are opened and when they are saved.
+- **Real files.** Opens `.xlsx`, `.xlsm`, `.xls`, `.xlsb`, `.ods`, `.csv`, `.tsv`, `.txt` and `.json`. Saves `.xlsx`, `.ods`, `.csv`, `.tsv` and `.json`. Excel files keep their formulas, cell formatting, column widths and row heights, merged cells, frozen panes, pictures, charts, names, tables, filters, validation, conditional formats, notes and protection, both when they are opened and when they are saved.
 - **Formatting like Excel.** Fonts (bold, italic, underline, strikethrough, size, colour), fill colours with Excel's theme palette, borders, alignment, indent, wrapped text, merge & center, number formats (currency, percent, dates, custom codes) and the Format Painter. `Ctrl+1` opens Format Cells.
 - **Pictures.** Insert PNG, JPEG, GIF and BMP pictures, then move, resize, layer and delete them. Pictures in Excel files are shown and saved back.
+- **Charts.** Column, bar, line, area, pie and scatter charts, made from the selection in one step. They update as the data changes and are saved as real Excel charts. Charts made in Excel are shown and kept unchanged.
 - **Rows and columns.** Insert and delete rows and columns (formulas, names, tables, rules, merges and pictures move with them), resize them by dragging or by typing a size, AutoFit, hide and unhide. Freeze panes keeps headings in view.
 - **A serious formula engine.** Around 400 functions, dynamic arrays that spill, `LET` and `LAMBDA`, structured table references, regular expressions and incremental recalculation with cycle detection.
 - **Data tools.** Sort, AutoFilter, remove duplicates, data validation with drop-down lists, conditional formatting (including colour scales and data bars), text to columns, Flash Fill, Goal Seek and pivot tables.
@@ -90,6 +91,7 @@ The result is a single file, `target/release/gui` (`gui.exe` on Windows), that c
   - **Bottom bar:** sheet tabs you can drag to reorder, colour and rename; the status bar shows the selection's figures (right-click to choose them) and a zoom slider. `Ctrl` + mouse wheel zooms too.
 - **Formatting:** the **Home** tab has the Font, Alignment and Number groups: `Ctrl+B` / `Ctrl+I` / `Ctrl+U` bold, italic and underline, `Ctrl+5` strikethrough, `Ctrl+Shift+4` currency, `Ctrl+Shift+5` percent, `Ctrl+Shift+1` thousands separators, and `Ctrl+1` for every option. **Format Painter** copies a cell's look to the cells you select next.
 - **Rows and columns:** `Ctrl+Shift+=` inserts rows (or columns, when whole columns are selected) and `Ctrl+-` deletes them. Drag a heading's edge to resize it, double-click the edge to fit the contents, and right-click a heading to insert, delete, hide, unhide or type a size. **View ▸ Freeze Panes** keeps the rows above and the columns left of the active cell in view.
+- **Charts:** select your data, including its header row and label column, and choose **Insert ▸ Chart** (`Alt+F1`). Pick a type, title and legend while watching a live preview. Move and resize a chart like a picture. Double-click it, or right-click it and choose **Edit Chart**, to change it.
 - **Pictures:** **Insert ▸ Pictures** puts a picture at the active cell. Drag it to move it, drag its corner to resize it (hold `Shift` to change its shape), and right-click it to bring it to the front, send it to the back, reset its size or delete it. `Delete` removes the selected picture.
 - Drag the **fill handle**, the small square at the corner of the selection, to copy cells or continue a series (1, 2 → 3, 4…). `Ctrl+D` / `Ctrl+R` fill down and right.
 - More keys: `Ctrl+F` find, `Ctrl+H` replace, `Ctrl+G` / `F5` go to, `Ctrl+T` table, `Ctrl+Shift+L` filter, `Alt+=` AutoSum, `Ctrl+E` Flash Fill, `Shift+F3` insert function, `Ctrl+F3` name manager, `Shift+F11` new sheet, ``Ctrl+` `` show formulas, `F1` all shortcuts. On macOS `Cmd` replaces `Ctrl`, except for `Ctrl+H`, ``Ctrl+` `` and `Ctrl+F1`, which use the Control key.
@@ -220,7 +222,7 @@ To test your own real-world files, put `.xlsx` or `.xlsm` files in `tests/corpus
 
 PotatoSheet covers the everyday work most people do in Excel, but not all of Excel yet. Being honest about the gaps:
 
-- **Charts, shapes and text boxes** are not drawn yet. They are kept exactly as they were when an Excel file is saved again, and charts follow a renamed sheet.
+- **Charts from other programs** are drawn as a preview (column, bar, line, area, pie and scatter) and kept exactly as they were when the file is saved again, but cannot be edited here. **Shapes and text boxes** are kept but not drawn.
 - **Macros and VBA** are never run. They are kept when you save as `.xlsm`, and dropped (with a warning) when you save as `.xlsx`.
 - **Pivot tables, slicers, form controls and links to other workbooks** are dropped when saving (the cells they showed are kept). You are told when this happens.
 - **Printing** and page setup are not available yet: export to CSV or open the saved `.xlsx` elsewhere to print.
