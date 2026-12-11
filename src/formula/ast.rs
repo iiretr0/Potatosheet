@@ -138,13 +138,15 @@ pub enum Expr {
     /// An argument left out, as in `IF(A1,,2)`.
     Missing,
     Ref(CellRef),
-    Range(RangeRef),
+    /// Boxed: ranges are rarer than numbers and operators, and keeping them
+    /// inline would make every node as big as a range.
+    Range(Box<RangeRef>),
     /// A defined name or a bare table name. The workbook replaces it with
     /// what it refers to before evaluation; an unknown name is `#NAME?`.
     Name(String),
     /// A structured table reference: `Sales[Amount]`, `Sales[[#Headers],[Qty]]`,
     /// or `[@Qty]` inside a table. Resolved by the workbook like a name.
-    Structured(StructRef),
+    Structured(Box<StructRef>),
     /// Parentheses written by the user, kept so printing is faithful.
     Paren(Box<Expr>),
     Unary(UnaryOp, Box<Expr>),
@@ -160,6 +162,16 @@ pub enum Expr {
     Invoke(Box<Expr>, Vec<Expr>),
     /// `A1#`: the whole range a dynamic-array formula in A1 spills into.
     Spill(CellRef),
+}
+
+impl Expr {
+    pub fn range(r: RangeRef) -> Expr {
+        Expr::Range(Box::new(r))
+    }
+
+    pub fn structured(r: StructRef) -> Expr {
+        Expr::Structured(Box::new(r))
+    }
 }
 
 impl Expr {

@@ -6,7 +6,7 @@
 //! are cached, so reading any cell is a hash lookup.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use crate::model::fasthash::{FastMap as HashMap, FastSet as HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -106,24 +106,24 @@ impl Workbook {
     /// A workbook with no sheets (for loaders that add their own).
     pub fn empty() -> Self {
         Workbook {
-            sheets: HashMap::new(),
+            sheets: HashMap::default(),
             order: Vec::new(),
             next_id: 0,
-            values: HashMap::new(),
+            values: HashMap::default(),
             graph: DepGraph::default(),
-            volatile: HashSet::new(),
+            volatile: HashSet::default(),
             today_override: None,
             last_recalc_count: 0,
             names: Vec::new(),
             tables: Vec::new(),
-            bound: HashMap::new(),
+            bound: HashMap::default(),
             has_macros: false,
             kept: None,
-            spills: HashMap::new(),
-            spill_owner: HashMap::new(),
-            blocked: HashMap::new(),
+            spills: HashMap::default(),
+            spill_owner: HashMap::default(),
+            blocked: HashMap::default(),
             base_dir: None,
-            file_cache: RefCell::new(HashMap::new()),
+            file_cache: RefCell::new(HashMap::default()),
             generation: 0,
             structure_lock: None,
             styles: StyleTable::default(),
@@ -742,7 +742,7 @@ impl Workbook {
         if b.area() == 1 {
             return Expr::Ref(CellRef { sheet, ..cell(b.c0, b.r0) });
         }
-        Expr::Range(RangeRef { sheet, start: cell(b.c0, b.r0), end: cell(b.c1, b.r1), whole_columns: false })
+        Expr::range(RangeRef { sheet, start: cell(b.c0, b.r0), end: cell(b.c1, b.r1), whole_columns: false })
     }
 
     // ----------------------------------------------------------------- reading
@@ -781,6 +781,35 @@ impl Workbook {
             Some(input) => input
                 .constant_value()
                 .unwrap_or_else(|| self.values.get(&key).cloned().unwrap_or_default()),
+        }
+    }
+
+    /// Call `f` with a cell's value without copying it where possible (range
+    /// scans visit many cells). Text constants go through `scratch`, whose
+    /// buffer is reused from cell to cell.
+    fn visit_value<R>(&self, key: CellKey, scratch: &mut Value, f: impl FnOnce(&Value) -> R) -> R {
+        let Some(sheet) = self.sheets.get(&key.sheet) else {
+            return f(&Value::Error(ErrorKind::Ref));
+        };
+        match sheet.get(key.col, key.row) {
+            None => match self.spill_owner.get(&key).and_then(|a| self.spills.get(a)) {
+                Some(sp) => f(sp.values.get((key.row - sp.bounds.r0) as usize, (key.col - sp.bounds.c0) as usize)),
+                None => f(&Value::Empty),
+            },
+            Some(CellInput::Formula(_)) => match self.values.get(&key) {
+                Some(v) => f(v),
+                None => f(&Value::Empty),
+            },
+            Some(CellInput::Text(t)) => {
+                if let Value::Text(buf) = &mut *scratch {
+                    buf.clear();
+                    buf.push_str(t);
+                } else {
+                    *scratch = Value::Text(t.clone());
+                }
+                f(scratch)
+            }
+            Some(input) => f(&input.constant_value().unwrap_or_default()),
         }
     }
 
@@ -1001,7 +1030,7 @@ impl Workbook {
     /// Formula cells that read (`col`, `row`) directly, in sheet order.
     pub fn dependents_of(&self, sheet: &str, col: u32, row: u32) -> Vec<(String, u32, u32)> {
         let Some(id) = self.sheet_id(sheet) else { return Vec::new() };
-        let mut keys = HashSet::new();
+        let mut keys = HashSet::default();
         self.graph.for_each_reader(CellKey::new(id, col, row), &mut |k| {
             keys.insert(k);
         });
@@ -1019,7 +1048,7 @@ impl Workbook {
     /// not those that only read from one.
     pub fn circular_cells(&self) -> Vec<(String, u32, u32)> {
         let circ = Value::Error(ErrorKind::Circular);
-        let mut found = HashSet::new();
+        let mut found = HashSet::default();
         for (&k, v) in &self.values {
             if *v == circ && !found.contains(&k) && self.graph.dependents(&[k]).contains(&k) {
                 found.insert(k);
@@ -1106,7 +1135,7 @@ impl Workbook {
             if let Expr::Spill(r) = e {
                 let target = r.sheet.as_deref().unwrap_or(sheet);
                 *e = match self.spill_range(target, r.col, r.row) {
-                    Some(b) => Expr::Range(RangeRef {
+                    Some(b) => Expr::range(RangeRef {
                         sheet: r.sheet.clone(),
                         start: CellRef { sheet: None, col: b.c0, row: b.r0, abs_col: r.abs_col, abs_row: r.abs_row },
                         end: CellRef { sheet: None, col: b.c1, row: b.r1, abs_col: r.abs_col, abs_row: r.abs_row },
@@ -1200,7 +1229,7 @@ impl Workbook {
     /// Anchors to recalculate because `changed` cells sit in their spill
     /// area or in the area they could not spill into.
     fn spill_anchors_touching(&self, changed: &[CellKey]) -> HashSet<CellKey> {
-        let mut out = HashSet::new();
+        let mut out = HashSet::default();
         for k in changed {
             if let Some(a) = self.spill_owner.get(k) {
                 out.insert(*a);
@@ -1217,7 +1246,7 @@ impl Workbook {
     /// Formulas to rerun because spill areas changed: their direct readers,
     /// and anchors that were blocked by them.
     fn readers_of_changed(&self, changed: &[(SheetId, Bounds)]) -> HashSet<CellKey> {
-        let mut out = HashSet::new();
+        let mut out = HashSet::default();
         for &(sheet, b) in changed {
             out.extend(self.graph.readers_of_area(sheet, b));
             for (a, bb) in &self.blocked {
@@ -1365,7 +1394,7 @@ impl Workbook {
     // ------------------------------------------------------------- calculation
 
     fn formula_keys(&self) -> HashSet<CellKey> {
-        let mut keys = HashSet::new();
+        let mut keys = HashSet::default();
         for (&id, sheet) in &self.sheets {
             for (&(col, row), input) in sheet.iter_cells() {
                 if input.is_formula() {
@@ -1380,7 +1409,7 @@ impl Workbook {
     /// and recalculate everything.
     fn rebuild(&mut self) {
         let mut entries = Vec::new();
-        let mut bound = HashMap::new();
+        let mut bound = HashMap::default();
         for (&id, sheet) in &self.sheets {
             for (&(col, row), input) in sheet.iter_cells() {
                 if let Some(expr) = input.as_formula().and_then(|f| f.expr()) {
@@ -1600,13 +1629,14 @@ impl EvalContext for Context<'_> {
         {
             cells.insert(at, (k.col, k.row));
         }
+        let mut scratch = Value::Empty;
         for (col, row) in cells {
             let key = CellKey::new(id, col, row);
-            let v = match pending {
-                Some((k, v)) if *k == key => v.clone(),
-                _ => self.wb.value_at(key),
+            let go_on = match pending {
+                Some((k, v)) if *k == key => v.is_empty() || visit(col, row, v),
+                _ => self.wb.visit_value(key, &mut scratch, |v| v.is_empty() || visit(col, row, v)),
             };
-            if !v.is_empty() && !visit(col, row, &v) {
+            if !go_on {
                 break;
             }
         }

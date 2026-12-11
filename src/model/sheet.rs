@@ -4,7 +4,7 @@
 //! [`Workbook`](super::workbook::Workbook) so the dependency graph and the
 //! calculated values always stay in step.
 
-use std::collections::HashMap;
+use crate::model::fasthash::FastMap as HashMap;
 
 use crate::formula::ast::Bounds;
 use crate::model::cell::CellInput;
@@ -46,7 +46,7 @@ impl Sheet {
     pub(crate) fn new(name: impl Into<String>) -> Self {
         Sheet {
             name: name.into(),
-            cells: HashMap::new(),
+            cells: HashMap::default(),
             visibility: Visibility::Visible,
             tab_color: None,
             rules: SheetRules::default(),

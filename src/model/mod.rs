@@ -5,6 +5,7 @@ pub mod address;
 pub mod cell;
 pub mod chart;
 pub mod deps;
+pub mod fasthash;
 pub mod kept;
 pub mod layout;
 pub mod names;

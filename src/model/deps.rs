@@ -11,7 +11,9 @@
 //! Planning never recurses, so a 100,000-row running total cannot overflow
 //! the stack.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+
+use crate::model::fasthash::{FastMap as HashMap, FastSet as HashSet};
 
 use crate::formula::ast::Bounds;
 
@@ -138,7 +140,7 @@ impl DepGraph {
     /// (used when a dynamic array's spill area changes).
     pub fn readers_of_area(&self, sheet: SheetId, area: Bounds) -> HashSet<CellKey> {
         let overlaps = |b: &Bounds| b.c0 <= area.c1 && area.c0 <= b.c1 && b.r0 <= area.r1 && area.r0 <= b.r1;
-        let mut out = HashSet::new();
+        let mut out = HashSet::default();
         if area.area() <= self.cell_readers.len() as u64 {
             for r in area.r0..=area.r1 {
                 for c in area.c0..=area.c1 {
@@ -172,7 +174,7 @@ impl DepGraph {
 
     /// Every formula that reads any of `seeds`, directly or indirectly.
     pub fn dependents(&self, seeds: &[CellKey]) -> HashSet<CellKey> {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut queue: VecDeque<CellKey> = seeds.iter().copied().collect();
         while let Some(k) = queue.pop_front() {
             self.for_each_reader(k, &mut |d| {
@@ -196,7 +198,7 @@ impl DepGraph {
         nodes.sort_unstable();
         let n = nodes.len();
         let index: HashMap<CellKey, usize> = nodes.iter().enumerate().map(|(i, &k)| (k, i)).collect();
-        let mut by_column: HashMap<(SheetId, u32), Vec<(u32, usize)>> = HashMap::new();
+        let mut by_column: HashMap<(SheetId, u32), Vec<(u32, usize)>> = HashMap::default();
         for (i, k) in nodes.iter().enumerate() {
             by_column.entry((k.sheet, k.col)).or_default().push((k.row, i));
         }
@@ -325,7 +327,7 @@ mod tests {
         g.set_precedents(k(0, 2), vec![Target::Cell(k(0, 1))]);
         g.set_precedents(k(5, 5), vec![Target::Cell(k(9, 9))]);
         let d = g.dependents(&[k(0, 0)]);
-        assert_eq!(d, HashSet::from([k(0, 1), k(0, 2)]));
+        assert_eq!(d, HashSet::from_iter([k(0, 1), k(0, 2)]));
     }
 
     #[test]
@@ -335,7 +337,7 @@ mod tests {
         g.set_precedents(k(0, 2), vec![Target::Cell(k(0, 1))]);
         g.set_precedents(k(0, 1), vec![Target::Cell(k(0, 0))]);
         g.set_precedents(k(0, 0), vec![]);
-        let plan = g.plan(&HashSet::from([k(0, 2), k(0, 1), k(0, 0)]));
+        let plan = g.plan(&HashSet::from_iter([k(0, 2), k(0, 1), k(0, 0)]));
         assert_eq!(plan.order, vec![k(0, 0), k(0, 1), k(0, 2)]);
         assert!(plan.cyclic.is_empty());
 
@@ -344,7 +346,7 @@ mod tests {
         g.set_precedents(k(1, 1), vec![Target::Cell(k(1, 0))]);
         g.set_precedents(k(1, 2), vec![Target::Cell(k(1, 0))]);
         g.set_precedents(k(1, 3), vec![Target::Cell(k(1, 2))]);
-        let plan = g.plan(&HashSet::from([k(1, 0), k(1, 1), k(1, 2), k(1, 3)]));
+        let plan = g.plan(&HashSet::from_iter([k(1, 0), k(1, 1), k(1, 2), k(1, 3)]));
         assert_eq!(plan.cyclic, vec![k(1, 0), k(1, 1)]);
         assert_eq!(plan.order, vec![k(1, 2), k(1, 3)]);
     }
@@ -353,7 +355,7 @@ mod tests {
     fn self_reference_through_a_range_is_a_cycle() {
         let mut g = DepGraph::default();
         g.set_precedents(k(0, 5), vec![area(0, 0, 0, 9)]);
-        let plan = g.plan(&HashSet::from([k(0, 5)]));
+        let plan = g.plan(&HashSet::from_iter([k(0, 5)]));
         assert_eq!(plan.cyclic, vec![k(0, 5)]);
     }
 

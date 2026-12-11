@@ -176,7 +176,7 @@ impl Parser {
                     Expr::Ref(start)
                 }
             }
-            Token::ColRange { sheet, start, end } => Expr::Range(RangeRef {
+            Token::ColRange { sheet, start, end } => Expr::range(RangeRef {
                 sheet: sheet.clone(),
                 start: CellRef { sheet: None, col: start.0, row: 0, abs_col: start.1, abs_row: false },
                 end: CellRef { sheet: None, col: end.0, row: 0, abs_col: end.1, abs_row: false },
@@ -190,7 +190,7 @@ impl Parser {
                 Expr::Call(name, args)
             }
             Token::Name(n) => Expr::Name(n),
-            Token::Structured { table, spec } => Expr::Structured(StructRef { table, spec }),
+            Token::Structured { table, spec } => Expr::structured(StructRef { table, spec }),
             other => return Err(format!("Unexpected {}", describe(&other))),
         })
     }
@@ -254,7 +254,7 @@ fn range(mut start: CellRef, mut end: CellRef) -> Result<Expr, String> {
         && sheet.as_deref().is_none_or(|s| !s.eq_ignore_ascii_case(&end_sheet)) {
             return Err("A range must stay on one sheet".to_string());
         }
-    Ok(Expr::Range(RangeRef { sheet, start, end, whole_columns: false }))
+    Ok(Expr::range(RangeRef { sheet, start, end, whole_columns: false }))
 }
 
 #[cfg(test)]

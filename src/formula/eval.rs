@@ -593,6 +593,14 @@ pub(crate) fn to_bool(v: &Value) -> Result<bool, ErrorKind> {
 
 /// Numbers are compared at Excel's 15-digit precision, so `0.1+0.2=0.3` is TRUE.
 pub(crate) fn numbers_equal(a: f64, b: f64) -> bool {
+    // Equal numbers, or numbers too far apart to agree in 15 significant
+    // digits, need no rounding (which formats them, and is slow).
+    if a == b {
+        return true;
+    }
+    if (a - b).abs() > 1e-13 * a.abs().max(b.abs()) {
+        return false;
+    }
     round_significant(a, SIGNIFICANT_DIGITS) == round_significant(b, SIGNIFICANT_DIGITS)
 }
 

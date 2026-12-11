@@ -207,6 +207,10 @@ cargo test                    # unit and integration tests
 cargo clippy --all-targets    # lints (kept warning-free)
 ```
 
+### Benchmark
+
+`cargo run --release --example bench [rows]` builds a sheet with an id, a label, two numbers and three formulas per row, plus column totals, SUMIFS, COUNTIF and VLOOKUP. It then times filling the sheet, editing one cell, saving and opening. At 100,000 rows on an Apple M-series laptop, editing one cell recalculates everything that depends on it in under 40 ms.
+
 ### Compatibility suite
 
 `cargo test --test compat` opens every workbook in `tests/fixtures`, saves it, and checks that:

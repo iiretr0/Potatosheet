@@ -22,6 +22,8 @@ pub(crate) enum CritOp {
 pub(crate) struct Criteria {
     pub op: CritOp,
     pub operand: Value,
+    /// A text operand, compiled once for matching against many cells.
+    pattern: Option<Pattern>,
 }
 
 impl Criteria {
@@ -30,7 +32,7 @@ impl Criteria {
             Value::Error(e) => return Err(e),
             Value::Text(s) => s,
             Value::Empty => String::new(),
-            other => return Ok(Criteria { op: CritOp::Eq, operand: other }),
+            other => return Ok(Criteria { op: CritOp::Eq, operand: other, pattern: None }),
         };
         let (op, rest) = [
             (">=", CritOp::Ge),
@@ -54,7 +56,11 @@ impl Criteria {
         } else {
             Value::Text(rest.to_string())
         };
-        Ok(Criteria { op, operand })
+        let pattern = match &operand {
+            Value::Text(t) => Some(Pattern::new(t)),
+            _ => None,
+        };
+        Ok(Criteria { op, operand, pattern })
     }
 
     pub fn equals(&self, cell: &Value) -> bool {
@@ -64,7 +70,10 @@ impl Criteria {
             (Value::Bool(x), Value::Bool(y)) => x == y,
             (Value::Error(x), Value::Error(y)) => x == y,
             (Value::Text(p), Value::Empty) => p.is_empty(),
-            (Value::Text(p), Value::Text(s)) => wildcard_match(p, s),
+            (Value::Text(p), Value::Text(s)) => match &self.pattern {
+                Some(pat) => pat.matches(s),
+                None => wildcard_match(p, s),
+            },
             _ => false,
         }
     }
@@ -97,32 +106,72 @@ impl Criteria {
     }
 }
 
-/// Case-insensitive match with `*` (any run), `?` (one character) and `~`
-/// (escape the next character).
-pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
-    #[derive(Clone, Copy, PartialEq)]
-    enum P {
-        Lit(char),
-        One,
-        Any,
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum P {
+    Lit(char),
+    One,
+    Any,
+}
+
+/// A wildcard pattern, lowercased and parsed once.
+#[derive(Debug, Clone)]
+pub(crate) struct Pattern {
+    parts: Vec<P>,
+    /// The lowercased text when there are no wildcards (a plain comparison).
+    literal: Option<String>,
+    ascii: bool,
+}
+
+impl Pattern {
+    pub fn new(pattern: &str) -> Pattern {
+        let mut parts = Vec::new();
+        let mut chars = pattern.chars().flat_map(char::to_lowercase);
+        while let Some(c) = chars.next() {
+            parts.push(match c {
+                '~' => match chars.next() {
+                    Some(n) => P::Lit(n),
+                    None => P::Lit('~'),
+                },
+                '*' => P::Any,
+                '?' => P::One,
+                c => P::Lit(c),
+            });
+        }
+        let literal = parts
+            .iter()
+            .map(|p| match p {
+                P::Lit(c) => Some(*c),
+                _ => None,
+            })
+            .collect::<Option<String>>();
+        let ascii = parts.iter().all(|p| !matches!(p, P::Lit(c) if !c.is_ascii()));
+        Pattern { parts, literal, ascii }
     }
-    let mut pat = Vec::new();
-    let mut chars = pattern.chars().flat_map(char::to_lowercase);
-    while let Some(c) = chars.next() {
-        pat.push(match c {
-            '~' => match chars.next() {
-                Some(n) => P::Lit(n),
-                None => P::Lit('~'),
-            },
-            '*' => P::Any,
-            '?' => P::One,
-            c => P::Lit(c),
-        });
+
+    /// Case-insensitive match, without allocating for ASCII text.
+    pub fn matches(&self, text: &str) -> bool {
+        if let Some(lit) = &self.literal {
+            return if text.is_ascii() {
+                lit.len() == text.len() && lit.bytes().zip(text.bytes()).all(|(a, b)| a == b.to_ascii_lowercase())
+            } else {
+                text.chars().flat_map(char::to_lowercase).eq(lit.chars())
+            };
+        }
+        if self.ascii && text.is_ascii() {
+            let bytes = text.as_bytes();
+            return run(&self.parts, bytes.len(), |p, t| matches!(p, P::Lit(c) if *c as u32 == u32::from(bytes[t].to_ascii_lowercase())));
+        }
+        let text: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+        run(&self.parts, text.len(), |p, t| matches!(p, P::Lit(c) if *c == text[t]))
     }
-    let text: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+}
+
+/// The wildcard algorithm over `len` characters; `lit(p, t)` tells whether
+/// literal part `p` matches character `t`.
+fn run(pat: &[P], len: usize, lit: impl Fn(&P, usize) -> bool) -> bool {
     let (mut p, mut t) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
-    while t < text.len() {
+    while t < len {
         match pat.get(p) {
             Some(P::Any) => {
                 star = Some((p, t));
@@ -132,7 +181,7 @@ pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
                 p += 1;
                 t += 1;
             }
-            Some(P::Lit(c)) if *c == text[t] => {
+            Some(x @ P::Lit(_)) if lit(x, t) => {
                 p += 1;
                 t += 1;
             }
@@ -147,6 +196,12 @@ pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
         }
     }
     pat[p..].iter().all(|x| *x == P::Any)
+}
+
+/// Case-insensitive match with `*` (any run), `?` (one character) and `~`
+/// (escape the next character).
+pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
+    Pattern::new(pattern).matches(text)
 }
 
 /// Does `text` use wildcards (an unescaped `*` or `?`)?
