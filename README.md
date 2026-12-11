@@ -200,6 +200,35 @@ The [`configs/`](configs) folder has files to use as they are or to copy and cha
 
 Shortcut names are the command names the app shows (in the ribbon, menus and title-bar search). `Ctrl` means `Cmd` on macOS, and `Control` is the real Control key. Your shortcuts win over the built-in ones, and **F1** lists them.
 
+## Command line
+
+The terminal app can also run single commands with no window, for scripts, CI and git:
+
+```bash
+potatosheet calc budget.xlsx --set B2=1200 --get B10      # what-if: change inputs, read results
+potatosheet calc budget.xlsx --get 'Summary!A1:D5'        # a range, as tab-separated rows
+potatosheet convert budget.xlsx budget.csv --values       # any supported format to any other
+potatosheet diff last-month.xlsx this-month.xlsx          # changed cells, rows, sheets and names
+potatosheet check budget.xlsx                             # opens, saves and checks the file's structure
+potatosheet cat budget.xlsx                               # every cell as text
+```
+
+`diff` and `check` exit with code 1 when they find something, so they work in scripts and CI.
+
+**Spreadsheets in git.** To have `git diff` show cell changes instead of "binary files differ", add this to `.gitattributes`:
+
+```
+*.xlsx diff=potatosheet
+*.xlsm diff=potatosheet
+*.ods  diff=potatosheet
+```
+
+Then run this once:
+
+```bash
+git config --global diff.potatosheet.textconv "potatosheet cat"
+```
+
 ## Development
 
 ```bash

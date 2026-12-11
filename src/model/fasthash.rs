@@ -23,11 +23,11 @@ impl FxHasher {
 impl Hasher for FxHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            self.add(u64::from_le_bytes(c.try_into().expect("8 bytes")));
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for c in chunks {
+            self.add(u64::from_le_bytes(*c));
         }
-        for &b in chunks.remainder() {
+        for &b in rest {
             self.add(u64::from(b));
         }
     }
@@ -81,10 +81,8 @@ mod tests {
         assert_eq!(m.len(), 10_000);
         assert_eq!(m[&(7, 999)], 1006);
         let hash = |k: (u32, u32)| {
-            use std::hash::{BuildHasher, Hash};
-            let mut h = BuildHasherDefault::<FxHasher>::default().build_hasher();
-            k.hash(&mut h);
-            h.finish()
+            use std::hash::BuildHasher;
+            BuildHasherDefault::<FxHasher>::default().hash_one(k)
         };
         assert_ne!(hash((0, 1)), hash((1, 0)));
     }

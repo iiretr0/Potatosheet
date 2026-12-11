@@ -6,7 +6,21 @@ use potatosheet::settings::AppSettings;
 use potatosheet::ui::TerminalUI;
 
 fn main() {
-    let cli = match Cli::parse(env::args().skip(1)) {
+    // `potatosheet calc …`, `diff`, `cat`, … run without the terminal UI.
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Some(first) = args.first()
+        && potatosheet::commands::NAMES.contains(&first.as_str())
+    {
+        let mut out = std::io::stdout().lock();
+        match potatosheet::commands::run(first, &args[1..], &mut out) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("{}", e);
+                std::process::exit(2);
+            }
+        }
+    }
+    let cli = match Cli::parse(args) {
         Ok(cli) => cli,
         Err(e) => {
             eprintln!("{}", e);
@@ -17,6 +31,7 @@ fn main() {
         Action::Run => {}
         Action::Help => {
             print!("{}", Cli::help("potatosheet", "a spreadsheet in your terminal"));
+            print!("\n{}", potatosheet::commands::HELP);
             return;
         }
         Action::Version => {
