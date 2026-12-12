@@ -299,7 +299,9 @@ PotatoSheet covers the everyday work most people do in Excel, but not all of Exc
 
 - **Charts from other programs** are drawn as a preview (column, bar, line, area, pie and scatter) and kept exactly as they were when the file is saved again, but cannot be edited here. **Shapes and text boxes** are kept but not drawn.
 - **Macros and VBA** are never run. They are kept when you save as `.xlsm`, and dropped (with a warning) when you save as `.xlsx`.
-- **Pivot tables, slicers, form controls and links to other workbooks** are dropped when saving (the cells they showed are kept). You are told when this happens.
+- **Pivot tables from Excel** are kept as they are and shown as their cells, but cannot be edited or refreshed here (Excel refreshes them). If rows or columns are inserted or deleted on a sheet they use, they are dropped when saving, with a note.
+- **Links to other workbooks** (`[1]Prices!B2`) are calculated from the values Excel saved for them and kept, but not refreshed from the other file.
+- **Slicers, timelines, form controls and 3D references** (`Jan:Dec!B2`): slicers, timelines and controls are dropped when saving, with a note. 3D-reference formulas show `#ERROR!` here but are saved back unchanged for Excel.
 - **Printing** and page setup are not available yet: export to CSV or open the saved `.xlsx` elsewhere to print.
 - **`.ods` files** keep their data, formulas and rules, but not their cell formatting yet. Use `.xlsx` to keep formatting.
 - **Fonts:** the font name is kept in the file, but cells are drawn with PotatoSheet's own font (or its monospace font for Courier and Consolas).

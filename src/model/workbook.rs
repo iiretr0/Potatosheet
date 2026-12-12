@@ -206,9 +206,19 @@ impl Workbook {
                 sheet.set_layout(layout);
             }
         }
+        self.with_pivots(|p| p.rename_sheet(&old_name, &new));
         self.sheets.get_mut(&id).expect("sheet exists").set_name(new);
         self.rebuild();
         Ok(())
+    }
+
+    /// Change the kept pivot tables, if there are any.
+    pub(crate) fn with_pivots(&mut self, f: impl FnOnce(&mut crate::model::kept::KeptPivots)) {
+        if let Some(k) = &mut self.kept
+            && !k.pivots.parts.is_empty()
+        {
+            f(&mut std::rc::Rc::make_mut(k).pivots);
+        }
     }
 
     /// Delete a sheet. Formulas that referred to it show `#REF!`.
@@ -225,6 +235,8 @@ impl Workbook {
         self.values.retain(|k, _| k.sheet != id);
         self.names.retain(|n| n.scope != Some(id));
         self.tables.retain(|t| t.sheet != id);
+        let name = name.to_string();
+        self.with_pivots(|p| p.drop_sheet(&name, "the sheet was deleted"));
         self.rebuild();
         Ok(())
     }
@@ -752,7 +764,7 @@ impl Workbook {
         if b.area() == 1 {
             return Expr::Ref(CellRef { sheet, ..cell(b.c0, b.r0) });
         }
-        Expr::range(RangeRef { sheet, start: cell(b.c0, b.r0), end: cell(b.c1, b.r1), whole_columns: false })
+        Expr::range(RangeRef { sheet, start: cell(b.c0, b.r0), end: cell(b.c1, b.r1), whole_columns: false, whole_rows: false })
     }
 
     // ----------------------------------------------------------------- reading
@@ -1150,6 +1162,7 @@ impl Workbook {
                         start: CellRef { sheet: None, col: b.c0, row: b.r0, abs_col: r.abs_col, abs_row: r.abs_row },
                         end: CellRef { sheet: None, col: b.c1, row: b.r1, abs_col: r.abs_col, abs_row: r.abs_row },
                         whole_columns: false,
+                        whole_rows: false,
                     }),
                     None => Expr::Error(ErrorKind::Ref),
                 };
@@ -1659,7 +1672,10 @@ impl EvalContext for Context<'_> {
                     _ => self.wb.value_at(key),
                 }
             }
-            None => Value::Error(ErrorKind::Ref),
+            None => match sheet.and_then(|s| self.wb.kept.as_ref()?.linked_sheet(s)) {
+                Some(cells) => cells.get(&(row, col)).cloned().unwrap_or_default(),
+                None => Value::Error(ErrorKind::Ref),
+            },
         }
     }
 
@@ -1669,7 +1685,16 @@ impl EvalContext for Context<'_> {
         bounds: Bounds,
         visit: &mut dyn FnMut(u32, u32, &Value) -> bool,
     ) -> Result<(), ErrorKind> {
-        let id = self.resolve(sheet).ok_or(ErrorKind::Ref)?;
+        let Some(id) = self.resolve(sheet) else {
+            // A sheet in a linked workbook: its cached values.
+            let cells = sheet.and_then(|s| self.wb.kept.as_ref()?.linked_sheet(s)).ok_or(ErrorKind::Ref)?;
+            for (&(row, col), v) in cells.range((bounds.r0, 0)..=(bounds.r1, u32::MAX)) {
+                if bounds.contains(col, row) && !v.is_empty() && !visit(col, row, v) {
+                    break;
+                }
+            }
+            return Ok(());
+        };
         let mut cells = self.wb.filled_in(id, bounds);
         let pending = self.pending.as_ref().filter(|(k, _)| k.sheet == id && bounds.contains(k.col, k.row));
         if let Some((k, _)) = pending
@@ -1707,6 +1732,12 @@ impl EvalContext for Context<'_> {
         let id = self.resolve(sheet).ok_or(ErrorKind::Ref)?;
         let name = self.wb.sheets[&id].name();
         Ok(self.wb.used_extent(name).map(|(_, r)| r))
+    }
+
+    fn used_cols(&self, sheet: Option<&str>) -> Result<Option<u32>, ErrorKind> {
+        let id = self.resolve(sheet).ok_or(ErrorKind::Ref)?;
+        let name = self.wb.sheets[&id].name();
+        Ok(self.wb.used_extent(name).map(|(c, _)| c))
     }
 
     fn spill_range(&self, sheet: Option<&str>, col: u32, row: u32) -> Option<Bounds> {
@@ -2456,6 +2487,88 @@ mod shared_formula_tests {
             assert_eq!(back.input("Sheet1", 2, r).source_text(), wb.input("Sheet1", 2, r).source_text(), "row {}", r + 1);
             assert_eq!(back.value("Sheet1", 2, r), wb.value("Sheet1", 2, r));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tricky_shared_formulas_survive_an_xlsx_round_trip() {
+        let mut wb = Workbook::new();
+        wb.add_sheet("My Sheet").unwrap();
+        wb.define_name("Rate", None, "=0.5", None).unwrap();
+        let shapes = [
+            "'My Sheet'!A{r}*2",
+            "SUM($A$1:A{r})",
+            "SUM(A:A)-A{r}",
+            "IF(A{r}>0,\"see A1 (B2)\",A{r})",
+            "A{r}&\"B2\"&'My Sheet'!$B{r}+C$1",
+            "Rate*A{r}",
+            "SUM($1:$1)+A{r}",
+            "LET(x,A{r},x*x)",
+            "MAP(A{r}:A{r},LAMBDA(v,v+1))",
+            "A{r}%+-A{r}^2",
+        ];
+        let mut cells = Vec::new();
+        for r in 1..=4u32 {
+            cells.push((0, r - 1, CellInput::Number(f64::from(r))));
+            for (k, shape) in shapes.iter().enumerate() {
+                cells.push((3 + k as u32, r - 1, CellInput::parse(&format!("={}", shape.replace("{r}", &r.to_string())))));
+            }
+        }
+        wb.set_cells("Sheet1", cells).unwrap();
+        for k in 0..shapes.len() as u32 {
+            assert!(shared(&wb, 3 + k, 3), "{} is shared", shapes[k as usize]);
+        }
+        let dir = std::env::temp_dir().join(format!("potatosheet-tricky-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tricky.xlsx");
+        crate::io::save(&wb, "Sheet1", &path, crate::io::ExportMode::Raw).unwrap();
+        let back = crate::io::load_workbook_from_file_with(&path, &crate::model::ParseRules::default()).unwrap();
+        for r in 0..4 {
+            for k in 0..shapes.len() as u32 {
+                assert_eq!(back.input("Sheet1", 3 + k, r).source_text(), wb.input("Sheet1", 3 + k, r).source_text(), "row {} shape {}", r + 1, k);
+                assert_eq!(back.value("Sheet1", 3 + k, r), wb.value("Sheet1", 3 + k, r), "row {} shape {}", r + 1, k);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod whole_row_tests {
+    use super::*;
+
+    #[test]
+    fn whole_rows_calculate_move_and_save() {
+        let mut wb = Workbook::new();
+        wb.add_sheet("Data").unwrap();
+        for (c, v) in [1.0, 2.0, 3.0].iter().enumerate() {
+            wb.set_cell("Sheet1", c as u32, 0, CellInput::Number(*v)).unwrap();
+            wb.set_cell("Data", c as u32 + 4, 2, CellInput::Number(v * 10.0)).unwrap();
+        }
+        wb.set_cell("Sheet1", 0, 4, CellInput::parse("=SUM(1:1)")).unwrap();
+        wb.set_cell("Sheet1", 1, 4, CellInput::parse("=SUM(Data!$3:$3)+COUNT(1:2)")).unwrap();
+        wb.set_cell("Sheet1", 2, 4, CellInput::parse("=INDEX(1:1,1,3)")).unwrap();
+        assert_eq!(wb.value("Sheet1", 0, 4), Value::Number(6.0));
+        assert_eq!(wb.value("Sheet1", 1, 4), Value::Number(63.0));
+        assert_eq!(wb.value("Sheet1", 2, 4), Value::Number(3.0));
+        // New cells in the row count at once.
+        wb.set_cell("Sheet1", 9, 0, CellInput::Number(4.0)).unwrap();
+        assert_eq!(wb.value("Sheet1", 0, 4), Value::Number(10.0));
+        // Rows move them; columns do not.
+        wb.insert_rows("Sheet1", 0, 1).unwrap();
+        assert_eq!(wb.input("Sheet1", 0, 5).source_text(), "=SUM(2:2)");
+        wb.insert_cols("Sheet1", 0, 1).unwrap();
+        assert_eq!(wb.input("Sheet1", 1, 5).source_text(), "=SUM(2:2)");
+        assert_eq!(wb.value("Sheet1", 1, 5), Value::Number(10.0));
+        assert_eq!(wb.input("Sheet1", 2, 5).source_text(), "=SUM(Data!$3:$3)+COUNT(2:3)");
+
+        let dir = std::env::temp_dir().join(format!("potatosheet-rows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rows.xlsx");
+        crate::io::save(&wb, "Sheet1", &path, crate::io::ExportMode::Raw).unwrap();
+        let back = crate::io::load_workbook_from_file_with(&path, &crate::model::ParseRules::default()).unwrap();
+        assert_eq!(back.input("Sheet1", 2, 5).source_text(), "=SUM(Data!$3:$3)+COUNT(2:3)");
+        assert_eq!(back.value("Sheet1", 1, 5), Value::Number(10.0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

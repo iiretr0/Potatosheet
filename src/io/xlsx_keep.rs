@@ -437,7 +437,7 @@ fn clashes_with_own(path: &str) -> bool {
 }
 
 /// `to` as a relationship target from a part in folder `from_dir`.
-fn relative(from_dir: &str, to: &str) -> String {
+pub(crate) fn relative(from_dir: &str, to: &str) -> String {
     let from: Vec<&str> = from_dir.split('/').filter(|s| !s.is_empty()).collect();
     let to_parts: Vec<&str> = to.split('/').collect();
     let common = from.iter().zip(&to_parts).take_while(|(a, b)| a == b).count();

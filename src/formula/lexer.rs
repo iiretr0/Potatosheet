@@ -2,7 +2,7 @@
 
 use crate::formula::ast::CellRef;
 use crate::formula::value::ErrorKind;
-use crate::model::address::{parse_a1, parse_col_ref};
+use crate::model::address::{parse_a1, parse_col_ref, MAX_ROW};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
@@ -13,6 +13,8 @@ pub enum Token {
     Ref(CellRef),
     /// Whole columns, e.g. `A:C` or `Sheet2!$B:$B`.
     ColRange { sheet: Option<String>, start: (u32, bool), end: (u32, bool) },
+    /// Whole rows (0-based), e.g. `1:1` or `Sheet2!$3:$5`.
+    RowRange { sheet: Option<String>, start: (u32, bool), end: (u32, bool) },
     /// A structured table reference such as `Sales[Amount]` or `[@Qty]`.
     Structured { table: Option<String>, spec: String },
     /// A function name (an identifier directly followed by `(`), upper-cased.
@@ -104,6 +106,11 @@ impl Lexer<'_> {
         let Some(c) = self.peek() else {
             return Ok(None);
         };
+        if matches!(c, '0'..='9' | '$')
+            && let Some((start, end)) = self.row_range()
+        {
+            return Ok(Some(Token::RowRange { sheet: None, start, end }));
+        }
         let tok = match c {
             '0'..='9' => self.number()?,
             '.' if self.rest()[1..].starts_with(|d: char| d.is_ascii_digit()) => self.number()?,
@@ -116,7 +123,16 @@ impl Lexer<'_> {
             c if c.is_alphabetic() || c == '_' || c == '$' || c == '\\' => self.word()?,
             '[' => {
                 let spec = self.bracketed()?;
-                Token::Structured { table: None, spec }
+                // `[1]Prices!B2`: a sheet in another workbook (Excel numbers
+                // the linked workbooks).
+                let save = self.pos;
+                let name = self.take_while(is_word_char).to_string();
+                if !name.is_empty() && self.eat('!') {
+                    self.after_sheet(format!("[{}]{}", spec, name))?
+                } else {
+                    self.pos = save;
+                    Token::Structured { table: None, spec }
+                }
             }
             _ => {
                 self.bump();
@@ -218,8 +234,39 @@ impl Lexer<'_> {
         Ok(s)
     }
 
+    /// `1:3` or `$2:$2` (rows, 0-based, and whether each is absolute), if
+    /// the reader is on one; otherwise nothing is read.
+    fn row_range(&mut self) -> Option<((u32, bool), (u32, bool))> {
+        let save = self.pos;
+        let row = |lx: &mut Self| -> Option<(u32, bool)> {
+            let abs = lx.eat('$');
+            let digits = lx.take_while(|c| c.is_ascii_digit());
+            let n: u32 = digits.parse().ok()?;
+            (1..=MAX_ROW + 1).contains(&n).then(|| (n - 1, abs))
+        };
+        let found = (|| {
+            let start = row(self)?;
+            if !self.eat(':') {
+                return None;
+            }
+            let end = row(self)?;
+            // `1:2.5` or `2:3A` are not rows.
+            if self.peek().is_some_and(|c| is_word_char(c) || c == '(') {
+                return None;
+            }
+            Some((start, end))
+        })();
+        if found.is_none() {
+            self.pos = save;
+        }
+        found
+    }
+
     /// A reference following `Sheet!`.
     fn after_sheet(&mut self, sheet: String) -> Result<Token, String> {
+        if let Some((start, end)) = self.row_range() {
+            return Ok(Token::RowRange { sheet: Some(sheet), start, end });
+        }
         let word = self.take_while(|c| c.is_ascii_alphanumeric() || c == '$').to_string();
         if let Some(a) = parse_a1(&word) {
             let r = CellRef { sheet: Some(sheet), col: a.col, row: a.row, abs_col: a.abs_col, abs_row: a.abs_row };

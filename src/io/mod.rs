@@ -288,6 +288,14 @@ pub fn save(workbook: &Workbook, active_sheet: &str, path: &Path, mode: ExportMo
     })?;
     let mut notes = Vec::new();
     let sheet_count = workbook.sheet_names().len();
+    if let Some(k) = workbook.kept_package() {
+        let excel = matches!(format, FileFormat::Xlsx | FileFormat::Xlsm);
+        if excel {
+            notes.extend(k.pivots.dropped.iter().cloned());
+        } else if !k.pivots.is_empty() {
+            notes.push("Pivot tables are kept in .xlsx files only (the cells they show are saved)".to_string());
+        }
+    }
     let bytes = match format {
         FileFormat::Csv | FileFormat::Tsv | FileFormat::Text => {
             if sheet_count > 1 {

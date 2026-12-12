@@ -800,8 +800,33 @@ pub(crate) fn read(path: &Path) -> Result<Extras, String> {
     let mut out = Extras { xf_formats: read_styles(&styles, &theme), ..Extras::default() };
     let types = ContentTypes::read(&zip)?;
     read_package(&zip, &types, &mut out.kept, &mut notes)?;
+    // Pivot caches and tables go into one set (tables point at caches).
+    let mut pivot_seen: HashMap<String, usize> = HashMap::new();
+    let mut pivots = std::mem::take(&mut out.kept.pivots);
+    let rel_types: BTreeMap<String, String> = raw_rels(&zip, "xl/workbook.xml")?.into_iter().map(|r| (r.id, r.rel_type)).collect();
     for ev in Reader::new(&book) {
         let Event::Start { name, attrs } = ev else { continue };
+        if name == "externalReference" {
+            if let Some(rid) = get(&attrs, "id")
+                && let Some(target) = targets.get(rid)
+                && let Some(set) = collect_set(&zip, &types, target)?
+            {
+                let sheets = std::str::from_utf8(&set.parts[0].data).map(read_link_cache).unwrap_or_default();
+                let rel_type = rel_types.get(rid).cloned().unwrap_or_default();
+                out.kept.links.push(crate::model::kept::KeptLink { rel_type, parts: set, sheets });
+            }
+            continue;
+        }
+        if name == "pivotCache" {
+            if let (Some(cache_id), Some(rid)) = (get(&attrs, "cacheId").and_then(|v| v.parse::<u32>().ok()), get(&attrs, "id"))
+                && let Some(target) = targets.get(rid)
+                && let Some(i) = xlsx_keep::collect(&zip, &types, target, &mut pivots.parts, &mut pivot_seen)?
+            {
+                let rel_type = rel_types.get(rid).cloned().unwrap_or_else(|| PIVOT_CACHE_REL.to_string());
+                pivots.caches.push((cache_id, rel_type, i));
+            }
+            continue;
+        }
         if name == "workbookProtection" {
             out.structure = read_workbook_protection(&attrs);
             continue;
@@ -828,8 +853,13 @@ pub(crate) fn read(path: &Path) -> Result<Extras, String> {
         }
         for r in raw_rels(&zip, part)? {
             let t = r.rel_type.rsplit('/').next().unwrap_or("");
+            if t == "pivotTable" && !r.external {
+                if let Some(i) = xlsx_keep::collect(&zip, &types, &r.target, &mut pivots.parts, &mut pivot_seen)? {
+                    pivots.tables.push((sheet.to_string(), r.rel_type.clone(), i));
+                }
+                continue;
+            }
             match t {
-                "pivotTable" => notes.insert("Pivot tables were not kept (the cells they showed were)".into()),
                 "ctrlProp" | "control" => notes.insert("Form controls and buttons were not kept".into()),
                 "slicer" | "timeline" => notes.insert("Slicers and timelines were not kept".into()),
                 _ => false,
@@ -843,9 +873,60 @@ pub(crate) fn read(path: &Path) -> Result<Extras, String> {
             out.sheets.push((sheet.to_string(), rules, protection));
         }
     }
+    // A table whose cache the workbook does not list cannot be written back.
+    let listed: Vec<usize> = pivots.caches.iter().map(|c| c.2).collect();
+    let before = pivots.tables.len();
+    pivots.tables.retain(|(_, _, t)| {
+        pivots.parts.parts[*t].rels.iter().any(|r| matches!(r.target, crate::model::kept::KeptTarget::Part(c) if listed.contains(&c)))
+    });
+    if pivots.tables.len() < before {
+        notes.insert("Some pivot tables were not kept: their data source is missing".into());
+    }
+    if !pivots.tables.is_empty() {
+        out.kept.pivots = pivots;
+    }
     out.notes = notes.into_iter().collect();
     Ok(out)
 }
+
+/// The values Excel cached from a linked workbook: each sheet's cells, by
+/// (row, col), from an `externalLink` part.
+fn read_link_cache(xml: &str) -> Vec<(String, crate::model::kept::LinkedCells)> {
+    use crate::formula::value::{ErrorKind, Value};
+    let mut sheets: Vec<(String, crate::model::kept::LinkedCells)> = Vec::new();
+    let mut current: Option<usize> = None;
+    let mut cell: Option<((u32, u32), String)> = None;
+    let mut r = Reader::new(xml);
+    while let Some(ev) = r.next() {
+        match ev {
+            Event::Start { name, attrs } => match name.as_str() {
+                "sheetName" => sheets.push((get(&attrs, "val").unwrap_or_default().to_string(), BTreeMap::new())),
+                "sheetData" => current = get(&attrs, "sheetId").and_then(|v| v.parse().ok()),
+                "cell" => {
+                    cell = get(&attrs, "r").and_then(parse_a1).map(|a| ((a.row, a.col), get(&attrs, "t").unwrap_or("n").to_string()));
+                }
+                "v" => {
+                    let text = r.element_text();
+                    if let (Some(((row, col), t)), Some((_, cells))) = (&cell, current.and_then(|i| sheets.get_mut(i))) {
+                        let v = match t.as_str() {
+                            "b" => Value::Bool(text.trim() == "1"),
+                            "e" => Value::Error(ErrorKind::from_code(text.trim()).unwrap_or(ErrorKind::NA)),
+                            "s" | "str" | "inlineStr" => Value::Text(text),
+                            _ => text.trim().parse().map(Value::Number).unwrap_or(Value::Text(text)),
+                        };
+                        cells.insert((*row, *col), v);
+                    }
+                }
+                _ => {}
+            },
+            Event::End { name } if name == "cell" => cell = None,
+            _ => {}
+        }
+    }
+    sheets
+}
+
+const PIVOT_CACHE_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition";
 
 /// Relationship targets of a part, by id.
 fn part_rels(zip: &ZipReader, part: &str) -> Result<BTreeMap<String, String>, String> {
@@ -891,10 +972,6 @@ fn read_package(zip: &ZipReader, types: &ContentTypes, kept: &mut KeptPackage, n
             if let Some(set) = collect_set(zip, types, &r.target)? {
                 kept.workbook_parts.push((r.rel_type, set));
             }
-        } else if last == "pivotCacheDefinition" {
-            notes.insert("Pivot tables were not kept (the cells they showed were)".into());
-        } else if last == "externalLink" {
-            notes.insert("Links to other workbooks were not kept (their last values were)".into());
         } else if last == "slicerCache" || last == "timelineCache" {
             notes.insert("Slicers and timelines were not kept".into());
         }

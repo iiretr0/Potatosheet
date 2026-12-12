@@ -37,6 +37,9 @@ struct Own {
     /// read differently (extra spaces, lower-case names) or it did not parse.
     source: Option<Box<str>>,
     parsed: Result<Expr, String>,
+    /// Read from a file another program wrote, so valid there even if
+    /// PotatoSheet cannot read it.
+    from_file: bool,
 }
 
 impl Formula {
@@ -47,11 +50,26 @@ impl Formula {
             Ok(e) => !prints_as(e, source),
             Err(_) => true,
         };
-        Formula(Repr::Own(Box::new(Own { source: keep.then(|| source.into()), parsed })))
+        Formula(Repr::Own(Box::new(Own { source: keep.then(|| source.into()), parsed, from_file: false })))
+    }
+
+    /// A formula read from a spreadsheet file: if PotatoSheet cannot parse
+    /// it, it is still written back to Excel files as a formula.
+    pub fn from_file(source: &str) -> Self {
+        let mut f = Formula::new(source);
+        if let Repr::Own(o) = &mut f.0 {
+            o.from_file = true;
+        }
+        f
+    }
+
+    /// Whether this formula came from a file (see [`Formula::from_file`]).
+    pub fn is_from_file(&self) -> bool {
+        matches!(&self.0, Repr::Own(o) if o.from_file)
     }
 
     pub fn from_expr(expr: Expr) -> Self {
-        Formula(Repr::Own(Box::new(Own { source: None, parsed: Ok(expr) })))
+        Formula(Repr::Own(Box::new(Own { source: None, parsed: Ok(expr), from_file: false })))
     }
 
     /// The formula text without the leading `=`.

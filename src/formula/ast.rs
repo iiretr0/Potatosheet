@@ -39,6 +39,9 @@ pub struct RangeRef {
     pub end: CellRef,
     /// Written as whole columns (`A:A`); rows span the full grid.
     pub whole_columns: bool,
+    /// Written as whole rows (`1:1`); columns span the full grid (and are
+    /// absolute, so they never move).
+    pub whole_rows: bool,
 }
 
 /// A structured reference as written: the table (if named) and the text
@@ -307,6 +310,7 @@ impl Expr {
             (Expr::Range(a), Expr::Range(b)) => {
                 a.sheet == b.sheet
                     && a.whole_columns == b.whole_columns
+                    && a.whole_rows == b.whole_rows
                     && cell(&a.start, &b.start, dc, dr, !b.whole_columns)
                     && cell(&a.end, &b.end, dc, dr, !b.whole_columns)
             }
@@ -340,8 +344,13 @@ impl Expr {
 
 /// Sheet names need quotes unless they are plain identifiers.
 fn write_sheet(f: &mut fmt::Formatter<'_>, sheet: &str) -> fmt::Result {
-    let plain = sheet.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
-        && sheet.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.');
+    let is_plain = |s: &str| s.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.');
+    // A sheet in another workbook: `[1]Prices`, written unquoted like Excel
+    // when the sheet name itself needs no quotes.
+    let plain = match sheet.strip_prefix('[').and_then(|s| s.split_once(']')) {
+        Some((book, name)) => !book.contains(['\'', '[']) && is_plain(name),
+        None => is_plain(sheet),
+    };
     if plain {
         write!(f, "{}!", sheet)
     } else {
@@ -377,6 +386,10 @@ impl fmt::Display for RangeRef {
         if self.whole_columns {
             let col = |r: &CellRef| format!("{}{}", if r.abs_col { "$" } else { "" }, col_label(r.col));
             return write!(f, "{}:{}", col(&self.start), col(&self.end));
+        }
+        if self.whole_rows {
+            let row = |r: &CellRef| format!("{}{}", if r.abs_row { "$" } else { "" }, r.row + 1);
+            return write!(f, "{}:{}", row(&self.start), row(&self.end));
         }
         write_cell(f, &self.start)?;
         f.write_str(":")?;

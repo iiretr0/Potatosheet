@@ -6,6 +6,7 @@
 
 use crate::formula::ast::{BinOp, CellRef, Expr, RangeRef, StructRef, UnaryOp};
 use crate::formula::lexer::{tokenize, Token};
+use crate::model::address::MAX_COL;
 
 /// Parse formula text (without the leading `=`).
 pub fn parse_formula(src: &str) -> Result<Expr, String> {
@@ -44,6 +45,7 @@ fn describe(t: &Token) -> String {
         Token::Error(e) => e.code().to_string(),
         Token::Ref(r) => format!("reference {}", r),
         Token::ColRange { .. } => "column range".to_string(),
+        Token::RowRange { .. } => "row range".to_string(),
         Token::Func(n) => format!("function {}", n),
         Token::Name(n) => format!("name '{}'", n),
         Token::Structured { .. } => "table reference".to_string(),
@@ -181,6 +183,14 @@ impl Parser {
                 start: CellRef { sheet: None, col: start.0, row: 0, abs_col: start.1, abs_row: false },
                 end: CellRef { sheet: None, col: end.0, row: 0, abs_col: end.1, abs_row: false },
                 whole_columns: true,
+                whole_rows: false,
+            }),
+            Token::RowRange { sheet, start, end } => Expr::range(RangeRef {
+                sheet: sheet.clone(),
+                start: CellRef { sheet: None, col: 0, row: start.0, abs_col: true, abs_row: start.1 },
+                end: CellRef { sheet: None, col: MAX_COL, row: end.0, abs_col: true, abs_row: end.1 },
+                whole_columns: false,
+                whole_rows: true,
             }),
             Token::Func(name) => {
                 if self.next() != Some(Token::LParen) {
@@ -254,7 +264,7 @@ fn range(mut start: CellRef, mut end: CellRef) -> Result<Expr, String> {
         && sheet.as_deref().is_none_or(|s| !s.eq_ignore_ascii_case(&end_sheet)) {
             return Err("A range must stay on one sheet".to_string());
         }
-    Ok(Expr::range(RangeRef { sheet, start, end, whole_columns: false }))
+    Ok(Expr::range(RangeRef { sheet, start, end, whole_columns: false, whole_rows: false }))
 }
 
 #[cfg(test)]

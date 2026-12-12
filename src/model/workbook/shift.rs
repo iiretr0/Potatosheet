@@ -115,7 +115,7 @@ impl Shift {
                 }
                 Expr::Range(r) if hits(&r.sheet) => {
                     touched = true;
-                    if r.whole_columns && self.axis == Axis::Rows {
+                    if (r.whole_columns && self.axis == Axis::Rows) || (r.whole_rows && self.axis == Axis::Cols) {
                         true
                     } else {
                         let (a, b) = match self.axis {
@@ -321,6 +321,8 @@ impl Workbook {
         // Results are worked out again from the moved formulas.
         self.values.retain(|k, _| k.sheet != id);
         self.generation += 1;
+        let name = self.sheets[&id].name().to_string();
+        self.with_pivots(|p| p.drop_sheet(&name, &format!("{} were inserted or deleted there", many)));
         self.rebuild();
         Ok(())
     }

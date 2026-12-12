@@ -62,6 +62,17 @@ pub trait EvalContext {
 
     /// The last row holding data on a sheet, so whole-column references
     /// (`A:A`) are read only as far as there is data.
+    /// The last column holding data on a sheet (for whole rows, `1:1`).
+    fn used_cols(&self, sheet: Option<&str>) -> Result<Option<u32>, ErrorKind> {
+        let mut last: Option<u32> = None;
+        let all = Bounds { c0: 0, r0: 0, c1: MAX_COL, r1: MAX_ROW };
+        self.for_each_cell(sheet, all, &mut |c, _, _| {
+            last = Some(last.map_or(c, |l| l.max(c)));
+            true
+        })?;
+        Ok(last)
+    }
+
     fn used_rows(&self, sheet: Option<&str>) -> Result<Option<u32>, ErrorKind> {
         let mut last: Option<u32> = None;
         let all = Bounds { c0: 0, r0: 0, c1: MAX_COL, r1: MAX_ROW };
@@ -459,13 +470,19 @@ impl<'a> Ev<'a> {
         }
     }
 
-    /// The rows of an area that hold data (whole columns stop at the last used row).
+    /// The part of an area that can hold data: whole columns stop at the
+    /// last used row, whole rows at the last used column.
     pub fn clip(&self, a: &Area) -> Result<Bounds, ErrorKind> {
-        if !a.whole_columns {
-            return Ok(a.bounds);
+        let mut b = a.bounds;
+        if a.whole_columns {
+            let last = self.ctx.used_rows(a.sheet.as_deref())?.unwrap_or(0);
+            b.r1 = b.r1.min(last);
         }
-        let last = self.ctx.used_rows(a.sheet.as_deref())?.unwrap_or(0);
-        Ok(Bounds { r1: a.bounds.r1.min(last), ..a.bounds })
+        if b.c0 == 0 && b.c1 == MAX_COL && b.height() > 0 {
+            let last = self.ctx.used_cols(a.sheet.as_deref())?.unwrap_or(0);
+            b.c1 = last;
+        }
+        Ok(b)
     }
 
     /// Read an area into an array.

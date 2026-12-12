@@ -19,7 +19,7 @@ use crate::formula::parser::parse_formula;
 use crate::formula::value::{ErrorKind, Value};
 use crate::io::xml;
 use crate::io::xlsx_chart;
-use crate::io::xlsx_keep::{rel_xml, KeptWriter};
+use crate::io::xlsx_keep::{rel_xml, relative, KeptWriter};
 use crate::io::xlsx_layout::{self, XfTable};
 use crate::io::xlsx_review;
 use crate::io::xlsx_rules::{self, Dxfs};
@@ -248,6 +248,12 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
     let mut image_kinds: Vec<&'static str> = Vec::new();
     let mut image_no = 1usize;
     let mut kept = KeptWriter::default();
+    // Pivot tables kept from the opened file (caches and tables, one set).
+    let pivots = wb.kept_package().map(|k| &k.pivots).filter(|p| !p.is_empty());
+    let pivot_paths = match pivots {
+        Some(p) => kept.write_set(&mut zip, &p.parts)?,
+        None => Vec::new(),
+    };
 
     for (i, name) in sheets.iter().enumerate() {
         let sheet = wb.get_sheet(name).expect("listed sheet exists");
@@ -371,7 +377,10 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
                             };
                             value_cell(&mut out, &r, Some(xml), &value, &mut strings);
                         }
-                        // A formula that does not parse is kept as its text.
+                        // A formula from a file that PotatoSheet cannot read is
+                        // written back as it came (Excel recalculates it on
+                        // opening); one typed with a mistake is kept as text.
+                        None if f.is_from_file() => value_cell(&mut out, &r, Some(FormulaXml::Plain(&f.source())), &Value::Error(ErrorKind::Name), &mut strings),
                         None => value_cell(&mut out, &r, None, &Value::Text(format!("={}", f.source())), &mut strings),
                     },
                     // A formatted cell without data is written empty.
@@ -465,6 +474,11 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
             zip_later(&mut sheet_parts, format!("xl/drawings/_rels/drawing{}.xml.rels", i + 1), drels);
             drawing_parts.push(i + 1);
         }
+        if let Some(p) = pivots {
+            for (k, (_, rel_type, part)) in p.tables.iter().filter(|t| t.0 == *name).enumerate() {
+                rel_xml(&mut rels, &format!("rIdP{}", k + 1), rel_type, &relative("xl/worksheets", &pivot_paths[*part]), false);
+            }
+        }
         out.push_str("</worksheet>");
         zip_later(&mut sheet_parts, format!("xl/worksheets/sheet{}.xml", i + 1), out);
         if !rels.is_empty() {
@@ -481,6 +495,7 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
     let mut root_rels = String::new();
     let mut book_rels = String::new();
     let mut code_name = None;
+    let mut link_refs = String::new();
     if let Some(k) = wb.kept_package() {
         for (n, (rel_type, set)) in k.package_parts.iter().enumerate() {
             let paths = kept.write_set(&mut zip, set)?;
@@ -493,6 +508,13 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
             rel_xml(&mut book_rels, &format!("rIdK{}", n + 1), rel_type, &target, false);
         }
         code_name = k.code_name.as_deref();
+        // Linked workbooks, in order: formulas call the first one [1].
+        for (n, link) in k.links.iter().enumerate() {
+            let rid = format!("rIdE{}", n + 1);
+            let paths = kept.write_set(&mut zip, &link.parts)?;
+            let _ = write!(link_refs, "<externalReference r:id=\"{}\"/>", rid);
+            rel_xml(&mut book_rels, &rid, &link.rel_type, &relative("xl", &paths[0]), false);
+        }
     }
 
     // Content types.
@@ -592,6 +614,9 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
         let _ = write!(book, "<sheet name=\"{}\" sheetId=\"{}\"{} r:id=\"rId{}\"/>", xml::attr(name), i + 1, state, i + 1);
     }
     book.push_str("</sheets>");
+    if !link_refs.is_empty() {
+        let _ = write!(book, "<externalReferences>{}</externalReferences>", link_refs);
+    }
     let names = wb.names();
     if !names.is_empty() || !filter_names.is_empty() {
         book.push_str("<definedNames>");
@@ -614,7 +639,17 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
         book.push_str("</definedNames>");
     }
     // Ask Excel to recalculate on open, so results always match its own engine.
-    book.push_str("<calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/></workbook>");
+    book.push_str("<calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/>");
+    if let Some(p) = pivots {
+        book.push_str("<pivotCaches>");
+        for (k, (cache_id, rel_type, part)) in p.caches.iter().enumerate() {
+            let rid = format!("rIdP{}", k + 1);
+            let _ = write!(book, "<pivotCache cacheId=\"{}\" r:id=\"{}\"/>", cache_id, rid);
+            rel_xml(&mut book_rels, &rid, rel_type, &relative("xl", &pivot_paths[*part]), false);
+        }
+        book.push_str("</pivotCaches>");
+    }
+    book.push_str("</workbook>");
     zip.add("xl/workbook.xml", book.as_bytes())?;
 
     let mut wb_rels = format!("{}<Relationships xmlns=\"{}\">", XML_DECL, PKG_REL_NS);

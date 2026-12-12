@@ -318,3 +318,93 @@ fn charts_from_other_programs_get_a_preview() {
     assert_eq!(data[0].values, vec![Some(120.0), Some(150.0), Some(90.0)]);
     assert_eq!(data[0].labels, vec!["Q1", "Q2", "Q3"]);
 }
+
+#[test]
+fn pivot_tables_are_kept_and_follow_their_sheets() {
+    let dir = scratch("pivots");
+    let src = manifest().join("tests/fixtures/pivot.xlsx");
+    let original = fs::read(&src).unwrap();
+    let original = ZipReader::new(&original).unwrap();
+    let saved_bytes = |wb: &Workbook, name: &str| {
+        let out = dir.join(name);
+        let saved = save(wb, "Data", &out, ExportMode::Raw).unwrap();
+        (fs::read(&out).unwrap(), saved.notes)
+    };
+
+    // Unchanged: every pivot part comes back byte for byte, linked from the
+    // workbook (by cache id) and from the sheet showing it.
+    let wb = load(&src, &ParseRules::default()).unwrap().workbook;
+    let (bytes, notes) = saved_bytes(&wb, "same.xlsx");
+    assert!(notes.is_empty(), "{:?}", notes);
+    assert!(package_problems(&bytes).is_empty(), "{:?}", package_problems(&bytes));
+    let zip = ZipReader::new(&bytes).unwrap();
+    for name in ["xl/pivotTables/pivotTable1.xml", "xl/pivotCache/pivotCacheDefinition1.xml", "xl/pivotCache/pivotCacheRecords1.xml"] {
+        assert_eq!(part(&zip, name), part(&original, name), "{}", name);
+    }
+    let book = String::from_utf8(part(&zip, "xl/workbook.xml").unwrap()).unwrap();
+    assert!(book.contains(r#"<pivotCaches><pivotCache cacheId="7" r:id="rIdP1"/></pivotCaches>"#), "{}", book);
+    let sheet_rels = String::from_utf8(part(&zip, "xl/worksheets/_rels/sheet2.xml.rels").unwrap()).unwrap();
+    assert!(sheet_rels.contains("../pivotTables/pivotTable1.xml"), "{}", sheet_rels);
+
+    // A renamed source sheet is renamed in the cache too.
+    let mut renamed = wb.clone();
+    renamed.rename_sheet("Data", "Sales & Costs").unwrap();
+    let out = dir.join("renamed.xlsx");
+    save(&renamed, "Summary", &out, ExportMode::Raw).unwrap();
+    let bytes = fs::read(&out).unwrap();
+    let zip = ZipReader::new(&bytes).unwrap();
+    let cache = String::from_utf8(part(&zip, "xl/pivotCache/pivotCacheDefinition1.xml").unwrap()).unwrap();
+    assert!(cache.contains(r#"<worksheetSource ref="A1:B5" sheet="Sales &amp; Costs"/>"#), "{}", cache);
+
+    // Rows inserted where the table is: its saved layout would no longer
+    // match, so it is let go, with a note.
+    let mut moved = wb.clone();
+    moved.insert_rows("Summary", 0, 1).unwrap();
+    let (bytes, notes) = saved_bytes(&moved, "moved.xlsx");
+    assert_eq!(notes, vec!["Pivot tables using 'Summary' were not kept: rows were inserted or deleted there".to_string()]);
+    assert!(package_problems(&bytes).is_empty());
+    let zip = ZipReader::new(&bytes).unwrap();
+    let names: Vec<&str> = zip.names().collect();
+    assert!(names.iter().all(|n| !n.contains("pivot")), "{:?}", names);
+    assert!(!String::from_utf8(part(&zip, "xl/workbook.xml").unwrap()).unwrap().contains("pivotCaches"));
+
+    // Other formats say so.
+    let saved = save(&wb, "Data", &dir.join("pivot.ods"), ExportMode::Raw).unwrap();
+    assert!(saved.notes.iter().any(|n| n.starts_with("Pivot tables are kept in .xlsx files only")), "{:?}", saved.notes);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn linked_workbooks_are_calculated_from_their_cache_and_kept() {
+    let dir = scratch("links");
+    let src = manifest().join("tests/fixtures/links.xlsx");
+    let original = fs::read(&src).unwrap();
+    let original = ZipReader::new(&original).unwrap();
+    let mut wb = load(&src, &ParseRules::default()).unwrap().workbook;
+    let v = |wb: &Workbook, c, r| wb.value("Orders", c, r);
+    assert_eq!(v(&wb, 2, 0), Value::Number(15.0));
+    assert_eq!(v(&wb, 2, 2), Value::Number(29.0 * 0.9));
+    assert_eq!(v(&wb, 0, 3), Value::Text("Fruit".into()));
+    assert_eq!(v(&wb, 1, 3), Value::Number(12.0));
+    wb.set_cell("Orders", 1, 0, potatosheet::model::CellInput::Number(10.0)).unwrap();
+    assert_eq!(v(&wb, 2, 0), Value::Number(50.0));
+
+    let out = dir.join("links.xlsx");
+    let saved = save(&wb, "Orders", &out, ExportMode::Raw).unwrap();
+    assert!(saved.notes.is_empty(), "{:?}", saved.notes);
+    let bytes = fs::read(&out).unwrap();
+    assert!(package_problems(&bytes).is_empty(), "{:?}", package_problems(&bytes));
+    let zip = ZipReader::new(&bytes).unwrap();
+    assert_eq!(part(&zip, "xl/externalLinks/externalLink1.xml"), part(&original, "xl/externalLinks/externalLink1.xml"));
+    let rels = String::from_utf8(part(&zip, "xl/externalLinks/_rels/externalLink1.xml.rels").unwrap()).unwrap();
+    assert!(rels.contains(r#"Target="Prices.xlsx" TargetMode="External""#), "{}", rels);
+    let book = String::from_utf8(part(&zip, "xl/workbook.xml").unwrap()).unwrap();
+    assert!(book.contains(r#"</sheets><externalReferences><externalReference r:id="rIdE1"/></externalReferences><definedNames>"#), "{}", book);
+    let sheet = String::from_utf8(part(&zip, "xl/worksheets/sheet1.xml").unwrap()).unwrap();
+    assert!(sheet.contains("<f>SUM([1]Prices!B2:B3)</f>"), "{}", sheet);
+    // A formula PotatoSheet cannot read (a 3D reference) stays a formula.
+    assert!(sheet.contains("<f>SUM(Orders:Orders!B1:B2)</f>"), "{}", sheet);
+    let back = load(&out, &ParseRules::default()).unwrap().workbook;
+    assert_eq!(v(&back, 2, 0), Value::Number(50.0));
+    let _ = fs::remove_dir_all(&dir);
+}

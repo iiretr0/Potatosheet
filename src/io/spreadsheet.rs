@@ -139,7 +139,7 @@ fn sheet_cells(values: &Range<Data>, formulas: Option<&Range<String>>, ods: bool
                     anchors.push((c, r));
                 }
                 let text = if ods { openformula_to_excel(text) } else { excel_from_file(text) };
-                let mut input = CellInput::formula(&text);
+                let mut input = CellInput::Formula(crate::model::Formula::from_file(&text));
                 if let CellInput::Formula(f) = &mut input {
                     if let Some(&(prow, idx)) = last_formula.get(&c)
                         && prow + 1 == r
@@ -195,6 +195,10 @@ pub(crate) fn load(path: &Path) -> Result<(Workbook, Vec<String>), String> {
     }
 
     let mut wb = Workbook::empty();
+    // Kept parts first: formulas reading linked workbooks need their values.
+    if let Some(Ok(e)) = &mut extras {
+        wb.set_kept_package(std::mem::take(&mut e.kept));
+    }
     let mut contents = Vec::new();
     for meta in &metadata {
         if meta.typ != SheetType::WorkSheet {
@@ -291,7 +295,6 @@ pub(crate) fn load(path: &Path) -> Result<(Workbook, Vec<String>), String> {
                     }
                 }
                 wb.set_structure_lock(extras.structure);
-                wb.set_kept_package(extras.kept);
                 for (name, color) in extras.tab_colors {
                     if wb.has_sheet(&name) {
                         let _ = wb.set_tab_color(&name, Some(color));
