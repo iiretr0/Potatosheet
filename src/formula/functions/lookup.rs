@@ -199,23 +199,46 @@ fn per_needle(a: &Args, needle: Val, f: &dyn Fn(&Value) -> R<Value>) -> Val {
 
 fn vhlookup(a: &Args, vertical: bool) -> R<Val> {
     a.arity(3, 4)?;
-    let table = a.array(1)?;
+    // A table on the sheet is read one column (or row) of keys at a time,
+    // plus the cell found: a lookup over a million rows stays cheap.
+    enum Table {
+        Cells(Option<String>, Bounds),
+        Values(Rc<Array>),
+    }
+    let table = match a.val(1) {
+        Val::R(area) => Table::Cells(area.sheet.clone(), a.ev.clip(&area)?),
+        other => Table::Values(a.ev.array(&other)?),
+    };
+    let (keys, width) = match &table {
+        Table::Values(t) => (if vertical { t.column(0) } else { t.row(0).to_vec() }, if vertical { t.cols() } else { t.rows() }),
+        Table::Cells(sheet, b) => {
+            let key_bounds = if vertical { Bounds { c1: b.c0, ..*b } } else { Bounds { r1: b.r0, ..*b } };
+            let keys = a.ev.materialize(&Area { sheet: sheet.clone(), bounds: key_bounds, whole_columns: false })?;
+            (if vertical { keys.column(0) } else { keys.row(0).to_vec() }, if vertical { b.width() as usize } else { b.height() as usize })
+        }
+    };
+    let get = |i: usize, k: usize| -> Value {
+        let (r, c) = if vertical { (i, k) } else { (k, i) };
+        match &table {
+            Table::Values(t) => t.get(r, c).clone(),
+            Table::Cells(sheet, b) => a.ev.ctx.cell(sheet.as_deref(), b.c0 + c as u32, b.r0 + r as u32),
+        }
+    };
     let approx = a.bool_or(3, true)?;
     let needle = a.val(0);
     let idx = a.val(2);
-    let keys = if vertical { table.column(0) } else { table.row(0).to_vec() };
     let find = |needle: &Value, k: f64| -> R<Value> {
         let k = k.trunc();
         if k < 1.0 {
             return Err(ErrorKind::Value);
         }
         let k = k as usize - 1;
-        if k >= if vertical { table.cols() } else { table.rows() } {
+        if k >= width {
             return Err(ErrorKind::Ref);
         }
         let hit = if approx { find_sorted(needle, &keys, false) } else { find_exact(needle, &keys, true, false) };
         let i = hit.ok_or(ErrorKind::NA)?;
-        Ok(if vertical { table.get(i, k) } else { table.get(k, i) }.clone())
+        Ok(get(i, k))
     };
     Ok(a.ev.broadcast(&[needle, idx], &|xs| match (&xs[0], to_number(&xs[1])) {
         (Value::Error(e), _) => Value::Error(*e),
@@ -926,6 +949,7 @@ mod tests {
         assert_eq!(g.eval("IFERROR(VLOOKUP(\"kiwi\", A2:C5, 2, FALSE), \"none\")"), t("none"));
         assert_eq!(g.eval_rows("VLOOKUP({\"banana\";\"apple\"}, A2:C5, 3, FALSE)"), vec![vec![n(0.25)], vec![n(0.5)]]);
         assert_eq!(g.eval("HLOOKUP(\"Qty\", A1:C5, 3, FALSE)"), n(5.0));
+        assert_eq!(g.eval("VLOOKUP(\"banana\", {\"apple\",1;\"banana\",2}, 2, FALSE)"), n(2.0));
 
         let brackets = Grid::with(&[
             ("A1", n(0.0)),

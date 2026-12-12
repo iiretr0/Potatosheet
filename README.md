@@ -271,7 +271,16 @@ cargo clippy --all-targets    # lints (kept warning-free)
 
 ### Benchmark
 
-`cargo run --release --example bench [rows]` builds a sheet with an id, a label, two numbers and three formulas per row, plus column totals, SUMIFS, COUNTIF and VLOOKUP. It then times filling the sheet, editing one cell, saving and opening. At 100,000 rows on an Apple M-series laptop, editing one cell recalculates everything that depends on it in under 40 ms.
+`cargo run --release --example bench [rows]` builds a sheet with an id, a label, two numbers and three formulas per row, plus column totals, SUMIFS, COUNTIF and VLOOKUP. It then times filling the sheet, editing one cell, saving and opening. `cargo run --release --example memprobe [rows]` reports heap use.
+
+On an Apple M-series laptop:
+
+| Rows | Edit one cell | Save | Open | Memory once open |
+| --- | --- | --- | --- | --- |
+| 100,000 | 18 ms | 0.4 s | 0.7 s | about 110 MB |
+| 1,000,000 | 0.3 s | 4.4 s | 8.2 s | about 1.1 GB |
+
+A formula filled down a column is stored once and shared by all its cells, as it is in Excel files.
 
 ### Compatibility suite
 

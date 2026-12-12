@@ -55,6 +55,10 @@ const OPENFORMULA_MICROSOFT: &[&str] = &["CONCAT", "IFS", "MAXIFS", "MINIFS", "S
 /// `_xlws.` markers Excel adds to newer functions (string contents untouched).
 pub fn excel_from_file(src: &str) -> String {
     let src = src.trim().trim_start_matches('=');
+    // Most formulas have no prefixes at all.
+    if !src.contains("_xl") {
+        return src.to_string();
+    }
     let mut out = src.to_string();
     for marker in ["_xlfn.", "_xlws.", "_xlpm."] {
         out = replace_outside_strings(&out, marker, "");

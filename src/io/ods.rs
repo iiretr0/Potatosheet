@@ -148,7 +148,7 @@ pub fn write(wb: &Workbook, mode: ExportMode) -> Result<Vec<u8>, String> {
                         let (attrs, content) = match formula {
                             Some(f) => match f.expr() {
                                 Some(expr) => {
-                                    let resolved = wb.resolve_spill_refs(name, &wb.resolve_tables(name, c, row, expr));
+                                    let resolved = wb.resolve_spill_refs(name, &wb.resolve_tables(name, c, row, &expr));
                                     let (a, p) = value_parts(&value);
                                     // A dynamic array is written as a matrix formula over its spill area.
                                     let matrix = wb

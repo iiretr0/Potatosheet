@@ -108,34 +108,53 @@ pub(crate) fn data_to_input(cell: &Data) -> Option<CellInput> {
 type SheetCells = (Vec<(u32, u32, CellInput)>, Vec<(u32, u32)>);
 
 fn sheet_cells(values: &Range<Data>, formulas: Option<&Range<String>>, ods: bool) -> SheetCells {
-    let mut cells = std::collections::HashMap::new();
+    // Both ranges are read row by row, so a merge gives the cells in row
+    // order, which lets a formula share with the one above it as it is read
+    // (big sheets would otherwise hold every formula separately first).
+    let mut out: Vec<(u32, u32, CellInput)> = Vec::new();
     let mut anchors = Vec::new();
-    let (r0, c0) = values.start().unwrap_or((0, 0));
-    for (dr, row) in values.rows().enumerate() {
-        for (dc, cell) in row.iter().enumerate() {
-            if let Some(input) = data_to_input(cell) {
-                cells.insert((c0 + dc as u32, r0 + dr as u32), input);
-            }
-        }
-    }
-    if let Some(formulas) = formulas {
-        let (r0, c0) = formulas.start().unwrap_or((0, 0));
-        for (dr, row) in formulas.rows().enumerate() {
-            for (dc, f) in row.iter().enumerate() {
-                if f.trim().is_empty() {
-                    continue;
+    // Per column: the row and index in `out` of the last formula.
+    let mut last_formula: crate::model::fasthash::FastMap<u32, (u32, usize)> = Default::default();
+    let (vr0, vc0) = values.start().unwrap_or((0, 0));
+    let mut vals = values.cells().filter_map(|(dr, dc, d)| data_to_input(d).map(|i| (vr0 + dr as u32, vc0 + dc as u32, i))).peekable();
+    let mut forms = formulas
+        .into_iter()
+        .flat_map(|f| {
+            let (fr0, fc0) = f.start().unwrap_or((0, 0));
+            f.cells().filter(|(_, _, t)| !t.trim().is_empty()).map(move |(dr, dc, t)| (fr0 + dr as u32, fc0 + dc as u32, t))
+        })
+        .peekable();
+    loop {
+        let next_val = vals.peek().map(|&(r, c, _)| (r, c));
+        let next_form = forms.peek().map(|&(r, c, _)| (r, c));
+        let (row, col, input) = match (next_val, next_form) {
+            (None, None) => break,
+            (Some(v), Some(f)) if v < f => vals.next().expect("peeked"),
+            (Some(_), None) => vals.next().expect("peeked"),
+            (v, Some(f)) => {
+                let (r, c, text) = forms.next().expect("peeked");
+                // The saved value under a formula is only its last result.
+                let saved = if v == Some(f) { vals.next().map(|(_, _, i)| i) } else { None };
+                if !matches!(&saved, Some(i) if i.constant_value() == Some(crate::formula::value::Value::Error(ErrorKind::Spill))) {
+                    anchors.push((c, r));
                 }
-                let text = if ods { openformula_to_excel(f) } else { excel_from_file(f) };
-                let at = (c0 + dc as u32, r0 + dr as u32);
-                let saved_spill_error = matches!(cells.get(&at), Some(i) if i.constant_value() == Some(crate::formula::value::Value::Error(ErrorKind::Spill)));
-                if !saved_spill_error {
-                    anchors.push(at);
+                let text = if ods { openformula_to_excel(text) } else { excel_from_file(text) };
+                let mut input = CellInput::formula(&text);
+                if let CellInput::Formula(f) = &mut input {
+                    if let Some(&(prow, idx)) = last_formula.get(&c)
+                        && prow + 1 == r
+                        && let CellInput::Formula(prev) = &mut out[idx].2
+                    {
+                        f.share_with(prev, 0, 1);
+                    }
+                    last_formula.insert(c, (r, out.len()));
                 }
-                cells.insert(at, CellInput::formula(&text));
+                (r, c, input)
             }
-        }
+        };
+        out.push((col, row, input));
     }
-    (cells.into_iter().map(|((c, r), input)| (c, r, input)).collect(), anchors)
+    (out, anchors)
 }
 
 /// Dynamic arrays come back from files as a formula plus plain copies of
@@ -165,6 +184,10 @@ fn release_saved_spills(wb: &mut Workbook, sheet: &str, anchors: &[(u32, u32)]) 
 pub(crate) fn load(path: &Path) -> Result<(Workbook, Vec<String>), String> {
     let ods = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ods"));
     let mut excel = open_workbook_auto(path).map_err(|e| format!("Could not open '{}': {}", path.display(), e))?;
+    // Formatting and rules come from a pass over each sheet's XML text.
+    // Done first, while nothing else is in memory: on big sheets the text
+    // alone is hundreds of megabytes.
+    let mut extras = matches!(excel, Sheets::Xlsx(_)).then(|| super::xlsx_rules::read(path));
     let mut notes = Vec::new();
     let metadata = excel.sheets_metadata().to_vec();
     if metadata.is_empty() {
@@ -251,8 +274,8 @@ pub(crate) fn load(path: &Path) -> Result<(Workbook, Vec<String>), String> {
     }
 
     // Filters, hidden rows, validation, conditional formats, notes and protection.
-    if matches!(excel, Sheets::Xlsx(_)) {
-        match super::xlsx_rules::read(path) {
+    if let Some(extras) = extras.take() {
+        match extras {
             Ok(extras) => {
                 for (name, rules, protection) in extras.sheets {
                     if !wb.has_sheet(&name) {

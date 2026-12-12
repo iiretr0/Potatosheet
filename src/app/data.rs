@@ -64,7 +64,7 @@ impl AppState {
         let rules = self.settings.parse_rules();
         let input = CellInput::parse_with(text, &rules);
         let value = match &input {
-            CellInput::Formula(f) => match self.workbook.evaluate_at(&self.sheet_name, col, row, f.source()) {
+            CellInput::Formula(f) => match self.workbook.evaluate_at(&self.sheet_name, col, row, &f.source()) {
                 Ok(o) => tools::first_value(&o),
                 Err(_) => return true,
             },

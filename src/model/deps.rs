@@ -44,10 +44,53 @@ pub const WIDE_COLUMNS: u32 = 64;
 
 #[derive(Debug, Clone, Default)]
 pub struct DepGraph {
-    precedents: HashMap<CellKey, Vec<Target>>,
-    cell_readers: HashMap<CellKey, Vec<CellKey>>,
+    /// Exactly sized: a growing `Vec` would keep room for four.
+    precedents: HashMap<CellKey, Box<[Target]>>,
+    cell_readers: HashMap<CellKey, Readers>,
     column_readers: HashMap<(SheetId, u32), Vec<(Bounds, CellKey)>>,
     wide_readers: Vec<(SheetId, Bounds, CellKey)>,
+}
+
+/// The formulas that read one cell. Most cells are read by one formula,
+/// kept inline without a separate allocation.
+#[derive(Debug, Clone)]
+enum Readers {
+    One(CellKey),
+    Many(Vec<CellKey>),
+}
+
+impl Readers {
+    fn push(&mut self, k: CellKey) {
+        match self {
+            Readers::One(a) => *self = Readers::Many(vec![*a, k]),
+            Readers::Many(v) => v.push(k),
+        }
+    }
+
+    fn as_slice(&self) -> &[CellKey] {
+        match self {
+            Readers::One(a) => std::slice::from_ref(a),
+            Readers::Many(v) => v,
+        }
+    }
+
+    /// Drop `k`; `false` when nothing is left.
+    fn remove(&mut self, k: CellKey) -> bool {
+        match self {
+            Readers::One(a) => *a != k,
+            Readers::Many(v) => {
+                v.retain(|&d| d != k);
+                match v.as_slice() {
+                    [] => false,
+                    [one] => {
+                        *self = Readers::One(*one);
+                        true
+                    }
+                    _ => true,
+                }
+            }
+        }
+    }
 }
 
 /// The order to recalculate a set of cells in.
@@ -65,7 +108,7 @@ impl DepGraph {
     }
 
     pub fn precedents(&self, cell: CellKey) -> &[Target] {
-        self.precedents.get(&cell).map(Vec::as_slice).unwrap_or(&[])
+        self.precedents.get(&cell).map(|t| &t[..]).unwrap_or(&[])
     }
 
     /// Replace what `cell` reads.
@@ -73,7 +116,12 @@ impl DepGraph {
         self.remove(cell);
         for t in &targets {
             match *t {
-                Target::Cell(k) => self.cell_readers.entry(k).or_default().push(cell),
+                Target::Cell(k) => match self.cell_readers.entry(k) {
+                    std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().push(cell),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(Readers::One(cell));
+                    }
+                },
                 Target::Area(sheet, b) if b.width() > WIDE_COLUMNS => self.wide_readers.push((sheet, b, cell)),
                 Target::Area(sheet, b) => {
                     for c in b.c0..=b.c1 {
@@ -83,7 +131,7 @@ impl DepGraph {
             }
         }
         if !targets.is_empty() {
-            self.precedents.insert(cell, targets);
+            self.precedents.insert(cell, targets.into_boxed_slice());
         }
     }
 
@@ -92,14 +140,13 @@ impl DepGraph {
         let Some(old) = self.precedents.remove(&cell) else {
             return;
         };
-        for t in old {
+        for &t in old.iter() {
             match t {
                 Target::Cell(k) => {
-                    if let Some(readers) = self.cell_readers.get_mut(&k) {
-                        readers.retain(|&d| d != cell);
-                        if readers.is_empty() {
-                            self.cell_readers.remove(&k);
-                        }
+                    if let Some(readers) = self.cell_readers.get_mut(&k)
+                        && !readers.remove(cell)
+                    {
+                        self.cell_readers.remove(&k);
                     }
                 }
                 Target::Area(_, b) if b.width() > WIDE_COLUMNS => self.wide_readers.retain(|&(_, _, d)| d != cell),
@@ -120,7 +167,7 @@ impl DepGraph {
     /// Formulas that read `cell` directly (may contain repeats).
     pub fn for_each_reader(&self, cell: CellKey, f: &mut dyn FnMut(CellKey)) {
         if let Some(readers) = self.cell_readers.get(&cell) {
-            readers.iter().copied().for_each(&mut *f);
+            readers.as_slice().iter().copied().for_each(&mut *f);
         }
         if let Some(list) = self.column_readers.get(&(cell.sheet, cell.col)) {
             for &(b, d) in list {
@@ -145,14 +192,14 @@ impl DepGraph {
             for r in area.r0..=area.r1 {
                 for c in area.c0..=area.c1 {
                     if let Some(list) = self.cell_readers.get(&CellKey::new(sheet, c, r)) {
-                        out.extend(list.iter().copied());
+                        out.extend(list.as_slice().iter().copied());
                     }
                 }
             }
         } else {
             for (k, list) in &self.cell_readers {
                 if k.sheet == sheet && area.contains(k.col, k.row) {
-                    out.extend(list.iter().copied());
+                    out.extend(list.as_slice().iter().copied());
                 }
             }
         }
@@ -194,61 +241,86 @@ impl DepGraph {
     /// cycle is marked `#CIRC!`, so `IFERROR` around a cycle works), the rest
     /// are reported as cyclic.
     pub fn plan(&self, dirty: &HashSet<CellKey>) -> Plan {
+        // Compact adjacency (offsets into one edge list, u32 indices): a full
+        // recalculation plans millions of cells at once.
         let mut nodes: Vec<CellKey> = dirty.iter().copied().collect();
         nodes.sort_unstable();
         let n = nodes.len();
-        let index: HashMap<CellKey, usize> = nodes.iter().enumerate().map(|(i, &k)| (k, i)).collect();
-        let mut by_column: HashMap<(SheetId, u32), Vec<(u32, usize)>> = HashMap::default();
+        let mut index: HashMap<CellKey, u32> = HashMap::with_capacity_and_hasher(n, Default::default());
+        index.extend(nodes.iter().enumerate().map(|(i, &k)| (k, i as u32)));
+        let mut by_column: HashMap<(SheetId, u32), Vec<(u32, u32)>> = HashMap::default();
         for (i, k) in nodes.iter().enumerate() {
-            by_column.entry((k.sheet, k.col)).or_default().push((k.row, i));
+            by_column.entry((k.sheet, k.col)).or_default().push((k.row, i as u32));
         }
         // Rows are already ascending within a column because nodes are sorted.
 
-        let mut reads: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for (i, &k) in nodes.iter().enumerate() {
+        // reads[i] = edges[read_at[i]..read_at[i + 1]]: the dirty cells i reads.
+        let mut read_at: Vec<u32> = Vec::with_capacity(n + 1);
+        let mut edges: Vec<u32> = Vec::new();
+        let mut scratch: Vec<u32> = Vec::new();
+        for &k in &nodes {
+            read_at.push(edges.len() as u32);
+            scratch.clear();
             for t in self.precedents(k) {
                 match *t {
                     Target::Cell(p) => {
                         if let Some(&j) = index.get(&p) {
-                            reads[i].push(j);
+                            scratch.push(j);
                         }
                     }
                     Target::Area(sheet, b) if b.width() <= WIDE_COLUMNS => {
                         for c in b.c0..=b.c1 {
                             if let Some(rows) = by_column.get(&(sheet, c)) {
                                 let start = rows.partition_point(|&(r, _)| r < b.r0);
-                                reads[i].extend(rows[start..].iter().take_while(|&&(r, _)| r <= b.r1).map(|&(_, j)| j));
+                                scratch.extend(rows[start..].iter().take_while(|&&(r, _)| r <= b.r1).map(|&(_, j)| j));
                             }
                         }
                     }
                     Target::Area(sheet, b) => {
-                        reads[i].extend(
-                            nodes.iter().enumerate().filter(|(_, q)| q.sheet == sheet && b.contains(q.col, q.row)).map(|(j, _)| j),
-                        );
+                        scratch.extend(nodes.iter().enumerate().filter(|(_, q)| q.sheet == sheet && b.contains(q.col, q.row)).map(|(j, _)| j as u32));
                     }
                 }
             }
-            reads[i].sort_unstable();
-            reads[i].dedup();
+            scratch.sort_unstable();
+            scratch.dedup();
+            edges.extend_from_slice(&scratch);
         }
-        let mut readers: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for (i, list) in reads.iter().enumerate() {
-            for &j in list {
-                readers[j].push(i);
+        read_at.push(edges.len() as u32);
+        drop(by_column);
+        drop(index);
+        let reads = |i: usize| &edges[read_at[i] as usize..read_at[i + 1] as usize];
+
+        // The same edges the other way: who reads each cell.
+        let mut reader_at = vec![0u32; n + 1];
+        for &j in &edges {
+            reader_at[j as usize + 1] += 1;
+        }
+        for i in 0..n {
+            reader_at[i + 1] += reader_at[i];
+        }
+        let mut fill = reader_at.clone();
+        let mut reader_edges = vec![0u32; edges.len()];
+        for i in 0..n {
+            for &j in reads(i) {
+                reader_edges[fill[j as usize] as usize] = i as u32;
+                fill[j as usize] += 1;
             }
         }
+        drop(fill);
+        let readers = |i: usize| &reader_edges[reader_at[i] as usize..reader_at[i + 1] as usize];
 
         // Kahn's algorithm.
-        let mut waiting: Vec<usize> = reads.iter().map(Vec::len).collect();
-        let mut queue: VecDeque<usize> = (0..n).filter(|&i| waiting[i] == 0).collect();
+        let mut waiting: Vec<u32> = (0..n).map(|i| read_at[i + 1] - read_at[i]).collect();
+        let mut queue: VecDeque<u32> = (0..n as u32).filter(|&i| waiting[i as usize] == 0).collect();
         let mut done = vec![false; n];
         let mut order = Vec::with_capacity(n);
         while let Some(i) = queue.pop_front() {
+            let i = i as usize;
             done[i] = true;
             order.push(nodes[i]);
-            for &r in &readers[i] {
-                waiting[r] -= 1;
-                if waiting[r] == 0 {
+            for &r in readers(i) {
+                waiting[r as usize] -= 1;
+                if waiting[r as usize] == 0 {
                     queue.push_back(r);
                 }
             }
@@ -261,7 +333,7 @@ impl DepGraph {
         let left: Vec<usize> = (0..n).filter(|&i| !done[i]).collect();
         let mut pending_readers = vec![0usize; n];
         for &i in &left {
-            pending_readers[i] = readers[i].iter().filter(|&&r| !done[r]).count();
+            pending_readers[i] = readers(i).iter().filter(|&&r| !done[r as usize]).count();
         }
         let mut stack: Vec<usize> = left.iter().copied().filter(|&i| pending_readers[i] == 0).collect();
         let mut peeled = Vec::new();
@@ -269,7 +341,8 @@ impl DepGraph {
         while let Some(i) = stack.pop() {
             is_peeled[i] = true;
             peeled.push(i);
-            for &p in &reads[i] {
+            for &p in reads(i) {
+                let p = p as usize;
                 if !done[p] && !is_peeled[p] {
                     pending_readers[p] -= 1;
                     if pending_readers[p] == 0 {

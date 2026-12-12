@@ -235,7 +235,7 @@ fn lambda(a: &Args) -> R<Val> {
         }
         params.push(p);
     }
-    Ok(Val::L(Rc::new(Lambda { params, body: a.exprs[n].clone(), env: a.env.clone() })))
+    Ok(Val::L(Rc::new(Lambda { params, body: a.exprs[n].clone(), env: a.env.clone(), shift: a.ev.shift() })))
 }
 
 impl Args<'_> {

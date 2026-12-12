@@ -15,7 +15,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::rc::Rc;
 
-use crate::formula::ast::{BinOp, Bounds, Expr, UnaryOp};
+use crate::formula::ast::{BinOp, Bounds, CellRef, Expr, UnaryOp};
 use crate::formula::functions;
 use crate::formula::value::{
     coerce_text_to_number, format_general, round_significant, Array, ErrorKind, Value, SIGNIFICANT_DIGITS,
@@ -159,6 +159,9 @@ pub struct Lambda {
     pub params: Vec<String>,
     pub body: Expr,
     pub env: Env,
+    /// The offset of the formula the LAMBDA was written in (see
+    /// [`Ev::shift`]), so its references stay its own wherever it is called.
+    pub shift: (i64, i64),
 }
 
 impl fmt::Debug for Lambda {
@@ -255,12 +258,22 @@ const MAX_CALL_DEPTH: u32 = 100;
 pub struct Ev<'a> {
     pub ctx: &'a dyn EvalContext,
     depth: Cell<u32>,
+    /// How far relative references move: a formula shared down a column is
+    /// stored once and evaluated for each cell with that cell's offset.
+    shift: Cell<(i64, i64)>,
 }
 
 /// Evaluate a formula as a cell shows it: an array result is kept whole
 /// (to spill); a blank result shows as 0, like Excel's `=A1` on a blank.
 pub fn evaluate_outcome(expr: &Expr, ctx: &dyn EvalContext) -> Outcome {
+    evaluate_outcome_shifted(expr, 0, 0, ctx)
+}
+
+/// [`evaluate_outcome`] for `expr` with its relative references moved by
+/// `dc` columns and `dr` rows (a shared formula in one of its cells).
+pub fn evaluate_outcome_shifted(expr: &Expr, dc: i64, dr: i64, ctx: &dyn EvalContext) -> Outcome {
     let ev = Ev::new(ctx);
+    ev.shift.set((dc, dr));
     let v = ev.eval(expr, &None);
     ev.outcome(v)
 }
@@ -275,7 +288,24 @@ pub fn evaluate(expr: &Expr, ctx: &dyn EvalContext) -> Value {
 
 impl<'a> Ev<'a> {
     pub fn new(ctx: &'a dyn EvalContext) -> Self {
-        Ev { ctx, depth: Cell::new(0) }
+        Ev { ctx, depth: Cell::new(0), shift: Cell::new((0, 0)) }
+    }
+
+    /// The current reference offset (for LAMBDA to capture).
+    pub fn shift(&self) -> (i64, i64) {
+        self.shift.get()
+    }
+
+    fn with_shift<T>(&self, shift: (i64, i64), f: impl FnOnce() -> T) -> T {
+        let before = self.shift.replace(shift);
+        let out = f();
+        self.shift.set(before);
+        out
+    }
+
+    fn cell_at(&self, r: &CellRef) -> (u32, u32) {
+        let (dc, dr) = self.shift.get();
+        (r.col_at(dc), r.row_at(dr))
     }
 
     pub fn eval(&self, expr: &Expr, env: &Env) -> Val {
@@ -285,8 +315,14 @@ impl<'a> Ev<'a> {
             Expr::Bool(b) => Val::S(Value::Bool(*b)),
             Expr::Error(e) => Val::err(*e),
             Expr::Missing => Val::S(Value::Empty),
-            Expr::Ref(r) => Val::R(Area::cell(r.sheet.clone(), r.col, r.row)),
-            Expr::Range(r) => Val::R(Area { sheet: r.sheet.clone(), bounds: r.bounds(), whole_columns: r.whole_columns }),
+            Expr::Ref(r) => {
+                let (c, row) = self.cell_at(r);
+                Val::R(Area::cell(r.sheet.clone(), c, row))
+            }
+            Expr::Range(r) => {
+                let (dc, dr) = self.shift.get();
+                Val::R(Area { sheet: r.sheet.clone(), bounds: r.bounds_at(dc, dr), whole_columns: r.whole_columns })
+            }
             Expr::Name(n) => match lookup(env, n) {
                 Some(b) => b.value.clone(),
                 // The workbook binds defined names before evaluating;
@@ -325,7 +361,7 @@ impl<'a> Ev<'a> {
                         && !functions::is_builtin(name)
                         && let Some(def) = self.ctx.defined_function(name)
                     {
-                        return match self.eval(&def, &None) {
+                        return match self.with_shift((0, 0), || self.eval(&def, &None)) {
                             Val::L(f) => self.invoke(&f, args, env),
                             Val::S(Value::Error(e)) => Val::err(e),
                             _ => Val::err(ErrorKind::Value),
@@ -354,10 +390,13 @@ impl<'a> Ev<'a> {
                 let cols = rows.first().map_or(0, Vec::len);
                 Val::from_array(Array::new(rows.len(), cols, data))
             }
-            Expr::Spill(r) => match self.ctx.spill_range(r.sheet.as_deref(), r.col, r.row) {
-                Some(bounds) => Val::R(Area { sheet: r.sheet.clone(), bounds, whole_columns: false }),
-                None => Val::err(ErrorKind::Ref),
-            },
+            Expr::Spill(r) => {
+                let (c, row) = self.cell_at(r);
+                match self.ctx.spill_range(r.sheet.as_deref(), c, row) {
+                    Some(bounds) => Val::R(Area { sheet: r.sheet.clone(), bounds, whole_columns: false }),
+                    None => Val::err(ErrorKind::Ref),
+                }
+            }
         }
     }
 
@@ -394,7 +433,7 @@ impl<'a> Ev<'a> {
             scope = bind(&scope, name, value, omitted);
         }
         self.depth.set(self.depth.get() + 1);
-        let result = self.eval(&f.body, &scope);
+        let result = self.with_shift(f.shift, || self.eval(&f.body, &scope));
         self.depth.set(self.depth.get() - 1);
         result
     }

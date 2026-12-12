@@ -199,7 +199,7 @@ fn show(o: &Outcome) -> String {
 pub fn steps(wb: &Workbook, sheet: &str, col: u32, row: u32) -> Result<Vec<Step>, String> {
     let input = wb.input(sheet, col, row);
     let formula = input.as_formula().ok_or("The cell does not hold a formula")?;
-    let original = formula.expr().ok_or_else(|| format!("The formula does not work: {}", formula.error().unwrap_or_default()))?.clone();
+    let original = formula.expr().ok_or_else(|| format!("The formula does not work: {}", formula.error().unwrap_or_default()))?.into_owned();
     let mut shown = original.clone();
     let mut out = Vec::new();
     let eval = |e: &Expr| wb.evaluate_expr_at_sheet(sheet, col, row, e, None).ok_or("The sheet no longer exists".to_string());

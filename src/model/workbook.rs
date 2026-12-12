@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::formula::ast::{Bounds, CellRef, Expr, RangeRef, StructRef};
-use crate::formula::eval::{evaluate_outcome, EvalContext, Outcome, RowState};
+use crate::formula::eval::{evaluate_outcome, evaluate_outcome_shifted, EvalContext, Outcome, RowState};
 use crate::formula::value::{Array, ErrorKind, Value, MAX_ARRAY_CELLS};
 use crate::model::address::{parse_a1, MAX_COL, MAX_ROW};
 use crate::model::cell::{CellInput, Formula};
@@ -508,7 +508,7 @@ impl Workbook {
             wb.find_table(r, key).is_some_and(|t| std::ptr::eq(t, &wb.tables[index]))
         };
         let rewrite = |wb: &Workbook, f: &Formula, key: CellKey| -> Option<Formula> {
-            let mut expr = f.expr()?.clone();
+            let mut expr = f.expr()?.into_owned();
             let mut changed = false;
             expr.walk_mut(&mut |e| {
                 if let Expr::Structured(r) = e
@@ -551,7 +551,7 @@ impl Workbook {
         }
         for (id, col, row, f) in cells {
             if let Some(sheet) = self.sheets.get_mut(&id) {
-                sheet.put(col, row, CellInput::Formula(Box::new(f)));
+                sheet.put(col, row, CellInput::Formula(f));
             }
         }
         for (i, f) in names {
@@ -602,6 +602,16 @@ impl Workbook {
 
     /// A formula with its names and table references replaced by the cells
     /// they stand for, as evaluated in `key`. `None` if it uses neither.
+    fn bind_formula(&self, key: CellKey, f: &Formula) -> Option<Expr> {
+        let (template, ..) = f.parts()?;
+        let mut needs = false;
+        template.walk(&mut |e| needs |= matches!(e, Expr::Name(_) | Expr::Structured(_)));
+        if !needs {
+            return None;
+        }
+        self.bind(key, &*f.expr()?)
+    }
+
     fn bind(&self, key: CellKey, expr: &Expr) -> Option<Expr> {
         let mut needs = false;
         expr.walk(&mut |e| needs |= matches!(e, Expr::Name(_) | Expr::Structured(_)));
@@ -622,7 +632,7 @@ impl Workbook {
         if let Some(e) = self.bound.get(&key) {
             return Some(e.clone());
         }
-        self.sheets[&id].get_input(col, row).as_formula()?.expr().cloned()
+        self.sheets[&id].get_input(col, row).as_formula()?.expr().map(std::borrow::Cow::into_owned)
     }
 
     /// Resolve only the table references in a formula (names stay), as the
@@ -704,7 +714,7 @@ impl Workbook {
             let Some(expr) = defined.formula.expr() else {
                 return Expr::Error(ErrorKind::Name);
             };
-            let mut expr = expr.clone();
+            let mut expr = expr.into_owned();
             self.expand(&mut expr, key, depth + 1);
             return match expr {
                 e @ (Expr::Ref(_) | Expr::Range(_) | Expr::Error(_) | Expr::Number(_) | Expr::Text(_) | Expr::Bool(_)) => e,
@@ -961,12 +971,12 @@ impl Workbook {
         let mut seeds = Vec::new();
         for (&id, s) in &self.sheets {
             for (&(col, row), input) in s.iter_cells() {
-                let Some(expr) = input.as_formula().and_then(|f| f.expr()) else { continue };
+                let Some((expr, dc, dr)) = input.as_formula().and_then(|f| f.parts()) else { continue };
                 let key = CellKey::new(id, col, row);
-                let expr = self.bound.get(&key).unwrap_or(expr);
+                let (expr, dc, dr) = self.bound.get(&key).map_or((expr, dc, dr), |b| (b, 0, 0));
                 let mut uses = false;
                 expr.walk(&mut |e| uses |= matches!(e, Expr::Call(n, _) if n == "SUBTOTAL" || n == "AGGREGATE"));
-                if uses && (id == sheet || self.references(id, expr).iter().any(|t| matches!(t, Target::Cell(k) if k.sheet == sheet) || matches!(t, Target::Area(s, _) if *s == sheet))) {
+                if uses && (id == sheet || self.references(id, expr, dc, dr).iter().any(|t| matches!(t, Target::Cell(k) if k.sheet == sheet) || matches!(t, Target::Area(s, _) if *s == sheet))) {
                     seeds.push(key);
                 }
             }
@@ -1316,26 +1326,45 @@ impl Workbook {
     ) -> Result<(), String> {
         let id = self.sheet_id(sheet).ok_or_else(|| format!("Sheet '{}' does not exist", sheet))?;
         let mut changed = Vec::new();
+        // A bulk edit recalculates everything, so its keys need not be kept.
+        let mut bulk = false;
         for (col, row, input) in cells {
             if col > MAX_COL || row > MAX_ROW {
+                // Cells already stored still get their results.
+                if bulk {
+                    self.recalculate_all();
+                } else if !changed.is_empty() {
+                    self.recalculate_after(&changed);
+                }
                 return Err(format!("Cell ({}, {}) is outside the sheet", col, row));
             }
             let key = CellKey::new(id, col, row);
             self.store(key, input);
-            changed.push(key);
+            if !bulk {
+                changed.push(key);
+                if changed.len() > BULK_EDIT {
+                    bulk = true;
+                    changed = Vec::new();
+                }
+            }
         }
-        self.recalculate_after(&changed);
+        if bulk {
+            self.recalculate_all();
+        } else {
+            self.recalculate_after(&changed);
+        }
         Ok(())
     }
 
     /// Put an input in place and update the graph, without recalculating.
     fn store(&mut self, key: CellKey, input: CellInput) {
-        let parsed = input.as_formula().and_then(|f| f.expr());
-        let bound = parsed.and_then(|e| self.bind(key, e));
-        let deps = bound
-            .as_ref()
-            .or(parsed)
-            .map(|e| (self.references(key.sheet, e), e.is_volatile()));
+        let parts = input.as_formula().and_then(|f| f.parts());
+        let bound = input.as_formula().and_then(|f| self.bind_formula(key, f));
+        let deps = match (&bound, parts) {
+            (Some(b), _) => Some((self.references(key.sheet, b, 0, 0), b.is_volatile())),
+            (None, Some((e, dc, dr))) => Some((self.references(key.sheet, e, dc, dr), e.is_volatile())),
+            (None, None) => None,
+        };
         match bound {
             Some(b) => {
                 self.bound.insert(key, b);
@@ -1368,12 +1397,13 @@ impl Workbook {
 
     /// The cells and ranges an expression reads. References to sheets that
     /// do not exist are left out (they evaluate to `#REF!`).
-    fn references(&self, own_sheet: SheetId, expr: &Expr) -> Vec<Target> {
+    /// `dc` and `dr` move relative references (a shared formula's offset).
+    fn references(&self, own_sheet: SheetId, expr: &Expr, dc: i64, dr: i64) -> Vec<Target> {
         let mut out = Vec::new();
         expr.walk(&mut |e| {
             let (sheet, bounds) = match e {
-                Expr::Ref(r) | Expr::Spill(r) => (r.sheet.as_deref(), Bounds::cell(r.col, r.row)),
-                Expr::Range(r) => (r.sheet.as_deref(), r.bounds()),
+                Expr::Ref(r) | Expr::Spill(r) => (r.sheet.as_deref(), Bounds::cell(r.col_at(dc), r.row_at(dr))),
+                Expr::Range(r) => (r.sheet.as_deref(), r.bounds_at(dc, dr)),
                 _ => return,
             };
             let Some(id) = (match sheet {
@@ -1408,15 +1438,20 @@ impl Workbook {
     /// Re-derive the whole graph (after sheets are added, renamed or removed)
     /// and recalculate everything.
     fn rebuild(&mut self) {
+        for sheet in self.sheets.values_mut() {
+            sheet.reshare();
+        }
         let mut entries = Vec::new();
         let mut bound = HashMap::default();
         for (&id, sheet) in &self.sheets {
             for (&(col, row), input) in sheet.iter_cells() {
-                if let Some(expr) = input.as_formula().and_then(|f| f.expr()) {
+                if let Some(f) = input.as_formula()
+                    && let Some((expr, dc, dr)) = f.parts()
+                {
                     let key = CellKey::new(id, col, row);
-                    let b = self.bind(key, expr);
-                    let effective = b.as_ref().unwrap_or(expr);
-                    entries.push((key, self.references(id, effective), effective.is_volatile()));
+                    let b = self.bind_formula(key, f);
+                    let (effective, dc, dr) = b.as_ref().map_or((expr, dc, dr), |b| (b, 0, 0));
+                    entries.push((key, self.references(id, effective, dc, dr), effective.is_volatile()));
                     if let Some(b) = b {
                         bound.insert(key, b);
                     }
@@ -1533,9 +1568,9 @@ impl Workbook {
         let input = self.sheets[&key.sheet].get_input(key.col, key.row);
         match input.as_formula() {
             None => Outcome::Value(input.constant_value().unwrap_or_default()),
-            Some(f) => match self.bound.get(&key).or(f.expr()) {
+            Some(f) => match self.bound.get(&key).map(|b| (b, 0, 0)).or(f.parts()) {
                 None => Outcome::Value(Value::Error(ErrorKind::Syntax)),
-                Some(expr) => evaluate_outcome(expr, &Context { wb: self, key, pending: None }),
+                Some((expr, dc, dr)) => evaluate_outcome_shifted(expr, dc, dr, &Context { wb: self, key, pending: None }),
             },
         }
     }
@@ -1543,6 +1578,19 @@ impl Workbook {
 
 /// Point references to sheet `old` at `new` instead, keeping the text in step.
 fn rename_sheet_in(f: &mut Formula, old: &str, new: &str) {
+    // Leave formulas that never name the sheet alone (and shared).
+    let Some((template, ..)) = f.parts() else { return };
+    let mut mentions = false;
+    template.walk(&mut |e| {
+        if let Expr::Ref(CellRef { sheet: Some(s), .. }) | Expr::Spill(CellRef { sheet: Some(s), .. }) = e {
+            mentions |= s.eq_ignore_ascii_case(old);
+        } else if let Expr::Range(r) = e {
+            mentions |= r.sheet.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(old));
+        }
+    });
+    if !mentions {
+        return;
+    }
     let mut changed = false;
     if let Some(expr) = f.expr_mut() {
         expr.walk_mut(&mut |e| {
@@ -1698,7 +1746,7 @@ impl EvalContext for Context<'_> {
 
     fn defined_function(&self, name: &str) -> Option<Expr> {
         let defined = self.wb.find_name(name, self.key.sheet)?;
-        let mut expr = defined.formula.expr()?.clone();
+        let mut expr = defined.formula.expr()?.into_owned();
         self.wb.expand(&mut expr, self.key, 1);
         Some(expr)
     }
@@ -2287,5 +2335,127 @@ mod tests {
         assert_eq!(get(&wb, "B2"), n(1.0));
         assert_eq!(get(&wb, "B3"), n(2.0));
         assert_eq!(get(&wb, "B4"), Value::Bool(true));
+    }
+}
+
+#[cfg(test)]
+mod shared_formula_tests {
+    use super::*;
+
+    fn n(x: f64) -> Value {
+        Value::Number(x)
+    }
+
+    /// A column of prices and quantities with `=A{r}*B{r}` filled down C.
+    fn filled(rows: u32) -> Workbook {
+        let mut wb = Workbook::new();
+        let mut cells = Vec::new();
+        for r in 0..rows {
+            cells.push((0, r, CellInput::Number(f64::from(r + 1))));
+            cells.push((1, r, CellInput::Number(2.0)));
+            cells.push((2, r, CellInput::parse(&format!("=A{}*B{}+$E$1", r + 1, r + 1))));
+        }
+        cells.push((4, 0, CellInput::Number(100.0)));
+        wb.set_cells("Sheet1", cells).unwrap();
+        wb
+    }
+
+    fn shared(wb: &Workbook, col: u32, row: u32) -> bool {
+        wb.input("Sheet1", col, row).as_formula().is_some_and(Formula::is_shared)
+    }
+
+    #[test]
+    fn filled_formulas_share_and_calculate_per_cell() {
+        let mut wb = filled(50);
+        assert!(shared(&wb, 2, 0) && shared(&wb, 2, 49));
+        assert_eq!(wb.value("Sheet1", 2, 9), n(120.0));
+        assert_eq!(wb.input("Sheet1", 2, 9).source_text(), "=A10*B10+$E$1");
+        // Each cell reads its own row, and the absolute cell for all.
+        wb.set_cell("Sheet1", 0, 9, CellInput::Number(1000.0)).unwrap();
+        assert_eq!(wb.value("Sheet1", 2, 9), n(2100.0));
+        assert_eq!(wb.value("Sheet1", 2, 10), n(122.0));
+        wb.set_cell("Sheet1", 4, 0, CellInput::Number(0.0)).unwrap();
+        assert_eq!(wb.value("Sheet1", 2, 49), n(100.0));
+        // Changing one cell of the run leaves the others alone.
+        wb.set_cell("Sheet1", 2, 20, CellInput::parse("=A21")).unwrap();
+        assert_eq!(wb.value("Sheet1", 2, 20), n(21.0));
+        assert_eq!(wb.value("Sheet1", 2, 21), n(44.0));
+        assert_eq!(wb.input("Sheet1", 2, 21).source_text(), "=A22*B22+$E$1");
+    }
+
+    #[test]
+    fn rows_inserted_and_sheets_renamed() {
+        let mut wb = filled(10);
+        wb.insert_rows("Sheet1", 3, 2).unwrap();
+        assert_eq!(wb.input("Sheet1", 2, 2).source_text(), "=A3*B3+$E$1");
+        assert_eq!(wb.input("Sheet1", 2, 5).source_text(), "=A6*B6+$E$1");
+        assert_eq!(wb.value("Sheet1", 2, 5), n(108.0));
+        assert!(shared(&wb, 2, 6) && shared(&wb, 2, 11), "moved formulas are shared again");
+        wb.delete_rows("Sheet1", 1, 1).unwrap();
+        assert_eq!(wb.input("Sheet1", 2, 1).source_text(), "=A2*B2+$E$1");
+        assert_eq!(wb.value("Sheet1", 2, 1), n(106.0));
+
+        let mut wb = Workbook::new();
+        wb.add_sheet("Data").unwrap();
+        let cells: Vec<_> = (0..5).map(|r| (0, r, CellInput::parse(&format!("=Data!A{}*2", r + 1)))).collect();
+        wb.set_cells("Sheet1", cells).unwrap();
+        wb.set_cell("Data", 0, 3, CellInput::Number(7.0)).unwrap();
+        wb.rename_sheet("Data", "Input").unwrap();
+        assert_eq!(wb.input("Sheet1", 0, 3).source_text(), "=Input!A4*2");
+        assert_eq!(wb.value("Sheet1", 0, 3), n(14.0));
+    }
+
+    #[test]
+    fn names_lambdas_and_spacing() {
+        let mut wb = filled(5);
+        // A LAMBDA from a name keeps its own references in every cell.
+        wb.define_name("PLUSE", None, "=LAMBDA(x, x + Sheet1!$E$1 + Sheet1!B1)", Some("Sheet1")).unwrap();
+        let cells: Vec<_> = (0..5).map(|r| (3, r, CellInput::parse(&format!("=PLUSE(A{})", r + 1)))).collect();
+        wb.set_cells("Sheet1", cells).unwrap();
+        assert!(shared(&wb, 3, 4));
+        assert_eq!(wb.value("Sheet1", 3, 4), n(5.0 + 100.0 + 2.0));
+        // Text typed with its own spacing is kept as typed.
+        wb.set_cell("Sheet1", 5, 0, CellInput::parse("=A1 * 2")).unwrap();
+        wb.set_cell("Sheet1", 5, 1, CellInput::parse("=A2 * 2")).unwrap();
+        assert_eq!(wb.input("Sheet1", 5, 1).source_text(), "=A2 * 2");
+        assert_eq!(wb.value("Sheet1", 5, 1), n(4.0));
+        // Filled right shares too.
+        let cells: Vec<_> = (6..9).map(|c| (c, 0, CellInput::parse(&format!("={}1+1", crate::model::address::col_label(c - 6))))).collect();
+        wb.set_cells("Sheet1", cells).unwrap();
+        assert!(shared(&wb, 8, 0));
+        assert_eq!(wb.value("Sheet1", 8, 0), n(103.0));
+    }
+
+    #[test]
+    fn copies_and_undo_snapshots_stay_independent() {
+        let mut wb = filled(5);
+        let before = wb.clone();
+        wb.set_cell("Sheet1", 2, 2, CellInput::parse("=0")).unwrap();
+        assert_eq!(before.value("Sheet1", 2, 2), n(106.0));
+        assert_eq!(before.input("Sheet1", 2, 3).source_text(), "=A4*B4+$E$1");
+        let moved = wb.input("Sheet1", 2, 4).shifted(1, 3);
+        assert_eq!(moved.source_text(), "=B8*C8+$E$1");
+        assert_eq!(wb.input("Sheet1", 2, 4), before.input("Sheet1", 2, 4));
+    }
+
+    #[test]
+    fn shared_formulas_survive_an_xlsx_round_trip() {
+        let mut wb = filled(30);
+        wb.set_cell("Sheet1", 2, 10, CellInput::parse("=A11-1")).unwrap();
+        let dir = std::env::temp_dir().join(format!("potatosheet-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shared.xlsx");
+        crate::io::save(&wb, "Sheet1", &path, crate::io::ExportMode::Raw).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let zip = crate::io::zip::ZipReader::new(&bytes).unwrap();
+        let xml = zip.read_text("xl/worksheets/sheet1.xml").unwrap().unwrap();
+        assert!(xml.contains(r#"<f t="shared" ref="C1:C10" si="0">A1*B1+$E$1</f>"#), "{}", &xml[..600.min(xml.len())]);
+        assert!(xml.contains(r#"<f t="shared" ref="C12:C30" si="1">"#));
+        let back = crate::io::load_workbook_from_file_with(&path, &crate::model::ParseRules::default()).unwrap();
+        for r in 0..30 {
+            assert_eq!(back.input("Sheet1", 2, r).source_text(), wb.input("Sheet1", 2, r).source_text(), "row {}", r + 1);
+            assert_eq!(back.value("Sheet1", 2, r), wb.value("Sheet1", 2, r));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -228,7 +228,7 @@ fn relative_text(expr: &Expr, col: u32, row: u32) -> String {
 fn signature(input: &CellInput, col: u32, row: u32) -> String {
     match input.as_formula() {
         Some(f) => match f.expr() {
-            Some(e) => format!("={}", relative_text(e, col, row)),
+            Some(e) => format!("={}", relative_text(&e, col, row)),
             None => format!("={}", f.source()),
         },
         None => input.source_text(),

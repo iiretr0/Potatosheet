@@ -112,6 +112,55 @@ enum FormulaXml<'a> {
     Plain(&'a str),
     /// A dynamic array spilling over `ref`.
     Spill(&'a str, Bounds),
+    /// The first cell of a run of one formula filled down `ref`, as Excel
+    /// writes them: the text once, then each cell points back to it.
+    SharedFirst(&'a str, usize, Bounds),
+    Shared(usize),
+}
+
+/// How a formula cell is written as part of a shared run.
+#[derive(Clone, Copy)]
+enum Run {
+    First(usize, Bounds),
+    Rest(usize),
+}
+
+/// Runs of cells down a column sharing one formula (two or more cells),
+/// numbered for the file. Formulas whose file text depends on the cell
+/// (table references, spill references) or that spill are left out.
+fn shared_runs(wb: &Workbook, name: &str, sheet: &crate::model::Sheet) -> std::collections::HashMap<(u32, u32), Run> {
+    let mut cells: Vec<(u32, u32, usize)> = sheet
+        .iter_cells()
+        .filter_map(|(&(c, r), input)| {
+            let f = input.as_formula()?;
+            let id = f.shared_id()?;
+            let (template, ..) = f.parts()?;
+            let mut plain = true;
+            template.walk(&mut |e| plain &= !matches!(e, Expr::Structured(_) | Expr::Spill(_)));
+            (plain && wb.spill_range(name, c, r).is_none() && wb.blocked_spill(name, c, r).is_none()).then_some((c, r, id))
+        })
+        .collect();
+    cells.sort_unstable();
+    let mut out = std::collections::HashMap::new();
+    let mut i = 0;
+    let mut si = 0;
+    while i < cells.len() {
+        let (c, r0, id) = cells[i];
+        let mut j = i + 1;
+        while j < cells.len() && cells[j].0 == c && cells[j].1 == cells[j - 1].1 + 1 && cells[j].2 == id {
+            j += 1;
+        }
+        if j - i >= 2 {
+            let r1 = cells[j - 1].1;
+            out.insert((c, r0), Run::First(si, Bounds { c0: c, r0, c1: c, r1 }));
+            for &(c, r, _) in &cells[i + 1..j] {
+                out.insert((c, r), Run::Rest(si));
+            }
+            si += 1;
+        }
+        i = j;
+    }
+    out
 }
 
 /// Strings are stored once in a shared table and referenced by index.
@@ -152,6 +201,8 @@ fn value_cell(out: &mut String, cell: &str, formula: Option<FormulaXml>, value: 
             format!("<f t=\"array\" ref=\"{}\">{}</f>", range_ref(&b), xml::text(f, true)),
             format!("{}\" cm=\"1", cell),
         ),
+        Some(FormulaXml::SharedFirst(f, si, b)) => (format!("<f t=\"shared\" ref=\"{}\" si=\"{}\">{}</f>", range_ref(&b), si, xml::text(f, true)), cell.to_string()),
+        Some(FormulaXml::Shared(si)) => (format!("<f t=\"shared\" si=\"{}\"/>", si), cell.to_string()),
     };
     let formula = (!f.is_empty()).then_some(());
     let _ = match value {
@@ -274,6 +325,7 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
         let mut rows: std::collections::BTreeSet<u32> = cells.iter().map(|&(_, r)| r).collect();
         rows.extend(hidden.iter().copied());
         rows.extend(xlsx_layout::rows_with_layout(layout, formats).into_keys());
+        let runs = if mode == ExportMode::Raw { shared_runs(wb, name, sheet) } else { Default::default() };
         let mut next_cell = 0usize;
         for row in rows {
             let mut attrs = xlsx_layout::row_attrs(layout, formats, row, &mut |style| xfs.id(style, 0));
@@ -299,17 +351,23 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
                     continue;
                 }
                 let value = wb.value(name, col, row);
+                let run = if mode == ExportMode::Raw { runs.get(&(col, row)).copied() } else { None };
+                if let Some(Run::Rest(si)) = run {
+                    value_cell(&mut out, &r, Some(FormulaXml::Shared(si)), &value, &mut strings);
+                    continue;
+                }
                 match sheet.get_input(col, row) {
                     CellInput::Formula(f) if mode == ExportMode::Raw => match f.expr() {
                         Some(expr) => {
-                            let expr = wb.resolve_spill_refs(name, expr);
+                            let expr = wb.resolve_spill_refs(name, &expr);
                             let text = file_formula(wb, name, col, row, &expr);
-                            let xml = match wb.spill_range(name, col, row) {
-                                Some(b) => {
+                            let xml = match (wb.spill_range(name, col, row), run) {
+                                (Some(b), _) => {
                                     any_spill = true;
                                     FormulaXml::Spill(&text, b)
                                 }
-                                None => FormulaXml::Plain(&text),
+                                (None, Some(Run::First(si, b))) => FormulaXml::SharedFirst(&text, si, b),
+                                (None, _) => FormulaXml::Plain(&text),
                             };
                             value_cell(&mut out, &r, Some(xml), &value, &mut strings);
                         }

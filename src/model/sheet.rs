@@ -167,13 +167,44 @@ impl Sheet {
     }
 
     /// Store `input`; an `Empty` input removes the cell. Returns the old input.
-    pub(crate) fn put(&mut self, col: u32, row: u32, input: CellInput) -> CellInput {
+    pub(crate) fn put(&mut self, col: u32, row: u32, mut input: CellInput) -> CellInput {
         let old = if input == CellInput::Empty {
             self.cells.remove(&(col, row))
         } else {
+            self.share(col, row, &mut input);
             self.cells.insert((col, row), input)
         };
         old.unwrap_or_default()
+    }
+
+    /// Share a formula's syntax tree with the cell above or to the left when
+    /// it is the same formula filled along (see [`Formula`](crate::model::Formula)).
+    fn share(&mut self, col: u32, row: u32, input: &mut CellInput) {
+        let CellInput::Formula(f) = input else { return };
+        if f.is_shared() {
+            return;
+        }
+        for (dc, dr) in [(0u32, 1u32), (1, 0)] {
+            let (Some(c), Some(r)) = (col.checked_sub(dc), row.checked_sub(dr)) else { continue };
+            if let Some(CellInput::Formula(prev)) = self.cells.get_mut(&(c, r))
+                && f.share_with(prev, i64::from(dc), i64::from(dr))
+            {
+                return;
+            }
+        }
+    }
+
+    /// Share formulas again after cells moved (rows or columns inserted or
+    /// deleted, a sort): moving gives every formula its own copy.
+    pub(crate) fn reshare(&mut self) {
+        let mut keys: Vec<(u32, u32)> = self.cells.iter().filter(|(_, c)| matches!(c, CellInput::Formula(f) if !f.is_shared())).map(|(k, _)| *k).collect();
+        keys.sort_unstable();
+        for (col, row) in keys {
+            if let Some(mut input) = self.cells.remove(&(col, row)) {
+                self.share(col, row, &mut input);
+                self.cells.insert((col, row), input);
+            }
+        }
     }
 
     /// Every cell, leaving the sheet empty.

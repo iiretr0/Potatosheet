@@ -7,65 +7,194 @@
 //! * A leading apostrophe forces text: `'123` is the text `123`.
 //! * Formulas are parsed once here; the syntax tree is reused on every recalculation.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use crate::formula::ast::Expr;
 use crate::formula::parser::parse_formula;
 use crate::formula::value::{format_general, ErrorKind, Value, SIGNIFICANT_DIGITS};
 
-/// A formula: its text as entered (without `=`) and its parsed form.
+/// A formula: its parsed form, and its text as entered (without `=`).
+///
+/// Most big sheets repeat one formula down a column (`=C2*D2`, `=C3*D3`,
+/// …). Those cells share one syntax tree, stored once for the first cell,
+/// and each keeps only its offset from it; relative references are moved
+/// by that offset when the formula is read or calculated. A formula takes
+/// 16 bytes in its cell either way.
 #[derive(Clone)]
-pub struct Formula {
-    source: String,
+pub struct Formula(Repr);
+
+#[derive(Clone)]
+enum Repr {
+    Own(Box<Own>),
+    /// `template` moved by `dc` columns and `dr` rows.
+    Shared { template: std::sync::Arc<Expr>, dr: i32, dc: i16 },
+}
+
+#[derive(Clone)]
+struct Own {
+    /// The text as typed, kept only when re-printing the syntax tree would
+    /// read differently (extra spaces, lower-case names) or it did not parse.
+    source: Option<Box<str>>,
     parsed: Result<Expr, String>,
 }
 
 impl Formula {
     pub fn new(source: &str) -> Self {
-        let source = source.trim().to_string();
-        let parsed = parse_formula(&source);
-        Formula { source, parsed }
+        let source = source.trim();
+        let parsed = parse_formula(source);
+        let keep = match &parsed {
+            Ok(e) => !prints_as(e, source),
+            Err(_) => true,
+        };
+        Formula(Repr::Own(Box::new(Own { source: keep.then(|| source.into()), parsed })))
     }
 
     pub fn from_expr(expr: Expr) -> Self {
-        Formula { source: expr.to_string(), parsed: Ok(expr) }
+        Formula(Repr::Own(Box::new(Own { source: None, parsed: Ok(expr) })))
     }
 
     /// The formula text without the leading `=`.
-    pub fn source(&self) -> &str {
-        &self.source
+    pub fn source(&self) -> Cow<'_, str> {
+        match &self.0 {
+            Repr::Own(o) => match (&o.source, &o.parsed) {
+                (Some(s), _) => Cow::Borrowed(s),
+                (None, Ok(e)) => Cow::Owned(e.to_string()),
+                (None, Err(_)) => Cow::Borrowed(""),
+            },
+            Repr::Shared { template, dr, dc } => Cow::Owned(template.shifted(i64::from(*dc), i64::from(*dr)).to_string()),
+        }
     }
 
-    pub fn expr(&self) -> Option<&Expr> {
-        self.parsed.as_ref().ok()
+    /// The syntax tree (built on demand for a shared formula).
+    pub fn expr(&self) -> Option<Cow<'_, Expr>> {
+        match &self.0 {
+            Repr::Own(o) => o.parsed.as_ref().ok().map(Cow::Borrowed),
+            Repr::Shared { template, dr, dc } => Some(Cow::Owned(template.shifted(i64::from(*dc), i64::from(*dr)))),
+        }
+    }
+
+    /// The syntax tree as stored, and how far its relative references move
+    /// for this cell: what the evaluator works from, without copying.
+    pub fn parts(&self) -> Option<(&Expr, i64, i64)> {
+        match &self.0 {
+            Repr::Own(o) => o.parsed.as_ref().ok().map(|e| (e, 0, 0)),
+            Repr::Shared { template, dr, dc } => Some((template, i64::from(*dc), i64::from(*dr))),
+        }
     }
 
     /// Why the formula could not be parsed, if it could not.
     pub fn error(&self) -> Option<&str> {
-        self.parsed.as_ref().err().map(String::as_str)
+        match &self.0 {
+            Repr::Own(o) => o.parsed.as_ref().err().map(String::as_str),
+            Repr::Shared { .. } => None,
+        }
     }
 
+    pub fn is_shared(&self) -> bool {
+        matches!(self.0, Repr::Shared { .. })
+    }
+
+    /// Identifies the shared syntax tree: equal for cells that share one.
+    pub fn shared_id(&self) -> Option<usize> {
+        match &self.0 {
+            Repr::Shared { template, .. } => Some(std::sync::Arc::as_ptr(template) as usize),
+            Repr::Own(_) => None,
+        }
+    }
+
+    /// The tree to change in place; a shared formula gets its own copy first.
     pub(crate) fn expr_mut(&mut self) -> Option<&mut Expr> {
-        self.parsed.as_mut().ok()
+        if let Repr::Shared { template, dr, dc } = &self.0 {
+            let own = template.shifted(i64::from(*dc), i64::from(*dr));
+            *self = Formula::from_expr(own);
+        }
+        match &mut self.0 {
+            Repr::Own(o) => o.parsed.as_mut().ok(),
+            Repr::Shared { .. } => None,
+        }
     }
 
     /// Re-print the source from the (edited) syntax tree.
     pub(crate) fn refresh_source(&mut self) {
-        if let Ok(e) = &self.parsed {
-            self.source = e.to_string();
+        if let Repr::Own(o) = &mut self.0
+            && o.parsed.is_ok()
+        {
+            o.source = None;
         }
     }
+
+    /// Share with `prev`, the formula `dc` columns and `dr` rows away, if
+    /// this one is the same formula moved along. Both become shared.
+    pub(crate) fn share_with(&mut self, prev: &mut Formula, dc: i64, dr: i64) -> bool {
+        let Repr::Own(me) = &self.0 else { return false };
+        let (Ok(expr), None) = (&me.parsed, &me.source) else { return false };
+        let (template, pdc, pdr) = match &prev.0 {
+            Repr::Shared { template, dr, dc } => (template.clone(), i64::from(*dc), i64::from(*dr)),
+            Repr::Own(o) => match (&o.parsed, &o.source) {
+                (Ok(_), None) => {
+                    // Make the earlier cell the template (moved, not copied).
+                    let Repr::Own(o) = std::mem::replace(&mut prev.0, Repr::Shared { template: std::sync::Arc::new(Expr::Missing), dr: 0, dc: 0 }) else { unreachable!() };
+                    let Ok(e) = o.parsed else { unreachable!() };
+                    let rc = std::sync::Arc::new(e);
+                    prev.0 = Repr::Shared { template: rc.clone(), dr: 0, dc: 0 };
+                    (rc, 0, 0)
+                }
+                _ => return false,
+            },
+        };
+        let (tdc, tdr) = (pdc + dc, pdr + dr);
+        let (Ok(sdc), Ok(sdr)) = (i16::try_from(tdc), i32::try_from(tdr)) else { return false };
+        if !expr.same_as_shifted(&template, tdc, tdr) {
+            // Undo making a lone template of the earlier cell.
+            if let Repr::Shared { template: t, dr: 0, dc: 0 } = &prev.0
+                && std::sync::Arc::strong_count(t) == 2
+            {
+                drop(template);
+                if let Repr::Shared { template: t, .. } = std::mem::replace(&mut prev.0, Repr::Shared { template: std::sync::Arc::new(Expr::Missing), dr: 0, dc: 0 }) {
+                    let e = std::sync::Arc::try_unwrap(t).unwrap_or_else(|t| (*t).clone());
+                    *prev = Formula::from_expr(e);
+                }
+            }
+            return false;
+        }
+        self.0 = Repr::Shared { template, dr: sdr, dc: sdc };
+        true
+    }
+}
+
+/// Whether `e` prints exactly as `text`, compared while printing.
+fn prints_as(e: &Expr, text: &str) -> bool {
+    struct Cmp<'a>(&'a str);
+    impl fmt::Write for Cmp<'_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            match self.0.strip_prefix(s) {
+                Some(rest) => {
+                    self.0 = rest;
+                    Ok(())
+                }
+                None => Err(fmt::Error),
+            }
+        }
+    }
+    let mut cmp = Cmp(text);
+    fmt::write(&mut cmp, format_args!("{}", e)).is_ok() && cmp.0.is_empty()
 }
 
 impl PartialEq for Formula {
     fn eq(&self, other: &Self) -> bool {
-        self.source == other.source
+        if let (Repr::Shared { template: a, dr: ar, dc: ac }, Repr::Shared { template: b, dr: br, dc: bc }) = (&self.0, &other.0)
+            && std::sync::Arc::ptr_eq(a, b)
+        {
+            return ar == br && ac == bc;
+        }
+        self.source() == other.source()
     }
 }
 
 impl fmt::Debug for Formula {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Formula({:?})", self.source)
+        write!(f, "Formula({:?})", self.source())
     }
 }
 
@@ -99,12 +228,12 @@ pub enum CellInput {
     Number(f64),
     Text(String),
     Bool(bool),
-    Formula(Box<Formula>),
+    Formula(Formula),
 }
 
 impl CellInput {
     pub fn formula(source: &str) -> CellInput {
-        CellInput::Formula(Box::new(Formula::new(source)))
+        CellInput::Formula(Formula::new(source))
     }
 
     /// Interpret what a user typed, with the default (data-safe) rules.
@@ -146,7 +275,7 @@ impl CellInput {
     pub fn shifted(&self, dc: i64, dr: i64) -> CellInput {
         match self {
             CellInput::Formula(f) if dc != 0 || dr != 0 => match f.expr() {
-                Some(e) => CellInput::Formula(Box::new(Formula::from_expr(e.shifted(dc, dr)))),
+                Some(e) => CellInput::Formula(Formula::from_expr(e.shifted(dc, dr))),
                 None => self.clone(),
             },
             other => other.clone(),

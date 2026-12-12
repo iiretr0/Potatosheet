@@ -274,16 +274,16 @@ impl Workbook {
                 if let CellInput::Formula(f) = input
                     && let Some(e) = f.expr()
                 {
-                    let mut e = e.clone();
+                    let mut e = e.into_owned();
                     if s.expr(&mut e, &own, &target) {
-                        **f = Formula::from_expr(e);
+                        *f = Formula::from_expr(e);
                     }
                 }
             }
         }
         for n in &mut self.names {
             if let Some(e) = n.formula.expr() {
-                let mut e = e.clone();
+                let mut e = e.into_owned();
                 if s.expr(&mut e, "", &target) {
                     n.formula = Formula::from_expr(e);
                 }

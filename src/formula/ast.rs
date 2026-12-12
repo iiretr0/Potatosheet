@@ -17,6 +17,20 @@ pub struct CellRef {
     pub abs_row: bool,
 }
 
+impl CellRef {
+    /// The column after moving `dc` columns (unchanged when absolute; kept
+    /// in the grid).
+    #[inline]
+    pub fn col_at(&self, dc: i64) -> u32 {
+        shift_coord(self.col, self.abs_col, dc, crate::model::address::MAX_COL).unwrap_or(self.col)
+    }
+
+    #[inline]
+    pub fn row_at(&self, dr: i64) -> u32 {
+        shift_coord(self.row, self.abs_row, dr, MAX_ROW).unwrap_or(self.row)
+    }
+}
+
 /// A rectangular block of cells: `A1:B10`, or whole columns `C:E`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RangeRef {
@@ -68,6 +82,21 @@ impl Bounds {
 }
 
 impl RangeRef {
+    /// [`bounds`](Self::bounds) with relative parts moved by `dc` columns
+    /// and `dr` rows (whole columns keep spanning every row).
+    #[inline]
+    pub fn bounds_at(&self, dc: i64, dr: i64) -> Bounds {
+        if dc == 0 && dr == 0 {
+            return self.bounds();
+        }
+        let (c0, c1) = (self.start.col_at(dc), self.end.col_at(dc));
+        if self.whole_columns {
+            return Bounds { c0: c0.min(c1), r0: 0, c1: c0.max(c1), r1: MAX_ROW };
+        }
+        let (r0, r1) = (self.start.row_at(dr), self.end.row_at(dr));
+        Bounds { c0: c0.min(c1), r0: r0.min(r1), c1: c0.max(c1), r1: r0.max(r1) }
+    }
+
     pub fn bounds(&self) -> Bounds {
         if self.whole_columns {
             return Bounds {
@@ -254,6 +283,45 @@ impl Expr {
         out
     }
 
+    /// True if this expression is `template.shifted(dc, dr)` with nothing
+    /// pushed off the grid, worked out without building the moved copy.
+    /// Formulas filled down a column are found this way and stored once.
+    pub fn same_as_shifted(&self, template: &Expr, dc: i64, dr: i64) -> bool {
+        fn cell(a: &CellRef, t: &CellRef, dc: i64, dr: i64, rows: bool) -> bool {
+            a.sheet == t.sheet
+                && a.abs_col == t.abs_col
+                && a.abs_row == t.abs_row
+                && shift_coord(t.col, t.abs_col, dc, crate::model::address::MAX_COL) == Some(a.col)
+                && if rows { shift_coord(t.row, t.abs_row, dr, MAX_ROW) == Some(a.row) } else { a.row == t.row }
+        }
+        fn all(a: &[Expr], t: &[Expr], dc: i64, dr: i64) -> bool {
+            a.len() == t.len() && a.iter().zip(t).all(|(x, y)| x.same_as_shifted(y, dc, dr))
+        }
+        match (self, template) {
+            (Expr::Number(a), Expr::Number(b)) => a.to_bits() == b.to_bits(),
+            (Expr::Text(a), Expr::Text(b)) => a == b,
+            (Expr::Bool(a), Expr::Bool(b)) => a == b,
+            (Expr::Error(a), Expr::Error(b)) => a == b,
+            (Expr::Missing, Expr::Missing) => true,
+            (Expr::Ref(a), Expr::Ref(b)) | (Expr::Spill(a), Expr::Spill(b)) => cell(a, b, dc, dr, true),
+            (Expr::Range(a), Expr::Range(b)) => {
+                a.sheet == b.sheet
+                    && a.whole_columns == b.whole_columns
+                    && cell(&a.start, &b.start, dc, dr, !b.whole_columns)
+                    && cell(&a.end, &b.end, dc, dr, !b.whole_columns)
+            }
+            (Expr::Name(a), Expr::Name(b)) => a == b,
+            (Expr::Structured(a), Expr::Structured(b)) => a == b,
+            (Expr::Paren(a), Expr::Paren(b)) | (Expr::Percent(a), Expr::Percent(b)) => a.same_as_shifted(b, dc, dr),
+            (Expr::Unary(o, a), Expr::Unary(p, b)) => o == p && a.same_as_shifted(b, dc, dr),
+            (Expr::Binary(o, a1, a2), Expr::Binary(p, b1, b2)) => o == p && a1.same_as_shifted(b1, dc, dr) && a2.same_as_shifted(b2, dc, dr),
+            (Expr::Call(n, a), Expr::Call(m, b)) => n == m && all(a, b, dc, dr),
+            (Expr::Array(a), Expr::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| all(x, y, dc, dr)),
+            (Expr::Invoke(f, a), Expr::Invoke(g, b)) => f.same_as_shifted(g, dc, dr) && all(a, b, dc, dr),
+            _ => false,
+        }
+    }
+
     /// True if the expression's result can change without any cell it
     /// names changing: the clock, random numbers, references built from
     /// text, and SQL queries (which name their tables inside the query).
@@ -376,4 +444,15 @@ fn write_args(f: &mut fmt::Formatter<'_>, args: &[Expr]) -> fmt::Result {
         write!(f, "{}", a)?;
     }
     f.write_str(")")
+}
+
+/// A column or row number moved by `by`, unless it is absolute (`$`).
+/// `None` when it would leave the grid.
+#[inline]
+pub fn shift_coord(at: u32, absolute: bool, by: i64, max: u32) -> Option<u32> {
+    if absolute || by == 0 {
+        return Some(at);
+    }
+    let n = i64::from(at) + by;
+    (0..=i64::from(max)).contains(&n).then_some(n as u32)
 }

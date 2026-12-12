@@ -41,6 +41,10 @@ fn main() {
     wb.set_cell("Sheet1", 2, 5, CellInput::Number(99.0)).unwrap();
     println!("edit one input cell:        {:>8.1} ms", t.elapsed().as_secs_f64() * 1000.0);
 
+    if let Some(path) = std::env::var_os("BENCH_SAVE") {
+        save(&wb, "Sheet1", std::path::Path::new(&path), ExportMode::Raw).unwrap();
+        return;
+    }
     if std::env::var_os("BENCH_EDITS").is_some() {
         let t = Instant::now();
         for k in 0..200 {

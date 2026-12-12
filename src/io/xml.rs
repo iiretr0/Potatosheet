@@ -60,6 +60,10 @@ pub struct Reader<'a> {
     pending_end: Option<String>,
 }
 
+fn memchr(needle: u8, hay: &[u8]) -> Option<usize> {
+    hay.iter().position(|&b| b == needle)
+}
+
 fn local(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
@@ -130,20 +134,51 @@ impl<'a> Reader<'a> {
     }
 
     /// Skip to the end of the element that just started (its children too).
+    /// Scans the text without building events: sheets skip millions of cells.
     pub fn skip_element(&mut self) {
-        let mut depth = 1;
-        for ev in self.by_ref() {
-            match ev {
-                Event::Start { .. } => depth += 1,
-                Event::End { .. } => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return;
+        if self.pending_end.take().is_some() {
+            return;
+        }
+        let bytes = self.src.as_bytes();
+        let mut depth = 1usize;
+        let mut i = self.pos;
+        while depth > 0 {
+            let Some(lt) = memchr(b'<', &bytes[i..]) else {
+                i = bytes.len();
+                break;
+            };
+            i += lt;
+            let rest = &self.src[i..];
+            if rest.starts_with("</") {
+                depth -= 1;
+                i += rest.find('>').map_or(rest.len(), |e| e + 1);
+            } else if rest.starts_with("<!--") {
+                i += rest.find("-->").map_or(rest.len(), |e| e + 3);
+            } else if let Some(body) = rest.strip_prefix("<![CDATA[") {
+                i += 9 + body.find("]]>").map_or(body.len(), |e| e + 3);
+            } else if rest.starts_with("<?") || rest.starts_with("<!") {
+                i += rest.find('>').map_or(rest.len(), |e| e + 1);
+            } else {
+                // A start tag: find its end outside quoted values.
+                let mut quote = None;
+                let mut j = 1;
+                let b = rest.as_bytes();
+                while j < b.len() {
+                    match (quote, b[j]) {
+                        (Some(q), c) if c == q => quote = None,
+                        (None, c @ (b'"' | b'\'')) => quote = Some(c),
+                        (None, b'>') => break,
+                        _ => {}
                     }
+                    j += 1;
                 }
-                Event::Text(_) => {}
+                if j < b.len() && b[j - 1] != b'/' {
+                    depth += 1;
+                }
+                i += (j + 1).min(b.len());
             }
         }
+        self.pos = i;
     }
 
     /// The text inside the element that just started, up to its end.
@@ -249,6 +284,22 @@ pub fn get<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skipping_lands_after_the_element() {
+        let src = r#"<row><c r="A1" s="1"><f>IF(A2&gt;1,"&lt;x&gt;",1)</f><v>1</v></c><c r="B1"/><!-- <c> --><c r="C1" t="x>y"><is><t><![CDATA[</c>]]></t></is></c><c r="D1"/></row>"#;
+        let mut r = Reader::new(src);
+        let mut seen = Vec::new();
+        while let Some(ev) = r.next() {
+            if let Event::Start { name, attrs } = ev
+                && name == "c"
+            {
+                seen.push(attrs[0].1.clone());
+                r.skip_element();
+            }
+        }
+        assert_eq!(seen, ["A1", "B1", "C1", "D1"]);
+    }
 
     #[test]
     fn reads_documents() {
