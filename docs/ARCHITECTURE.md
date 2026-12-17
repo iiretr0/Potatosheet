@@ -258,9 +258,10 @@ ods, csv, tsv and json keep cell contents only; rules are not saved there.
 
 ### Known limits (phase 3)
 
-* When rows or columns are inserted or deleted, rule ranges move with
-  them, but formulas inside validation and conditional-format rules are
-  not rewritten.
+* When rows or columns are inserted or deleted, rule ranges and the
+  formulas inside rules both move (`model/workbook/shift.rs`). A rule's
+  formula is written for its first range's top-left cell, so it is
+  adjusted like a formula typed there.
 * A validation list can be typed items or any formula giving a range
   (other sheets and names included). Some older Excel files keep
   cross-sheet lists in an `extLst` extension, which is not read.

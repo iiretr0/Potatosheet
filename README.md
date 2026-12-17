@@ -305,7 +305,7 @@ PotatoSheet covers the everyday work most people do in Excel, but not all of Exc
 - **Printing** and page setup are not available yet: export to CSV or open the saved `.xlsx` elsewhere to print.
 - **`.ods` files** keep their data, formulas and rules, but not their cell formatting yet. Use `.xlsx` to keep formatting.
 - **Fonts:** the font name is kept in the file, but cells are drawn with PotatoSheet's own font (or its monospace font for Courier and Consolas).
-- Columns cannot be inserted or deleted inside a table, and validation and conditional-format *formulas* do not adjust when rows or columns are inserted (their ranges do).
+- Columns cannot be inserted or deleted inside a table.
 - Sheet protection prevents accidental changes, as in Excel. It is not encryption.
 
 ## License

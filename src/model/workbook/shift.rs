@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::model::layout::Picture;
+use crate::model::rules::CfRule;
 
 /// Rows or columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +143,35 @@ impl Shift {
             }
         });
         touched
+    }
+
+    /// Adjust the formulas inside validation and conditional-format rules.
+    /// They are stored as text, written as if in the first range's top-left
+    /// cell, so they move exactly like a formula typed in that cell.
+    fn rule_formulas(&self, rules: &mut SheetRules, own: &str, target: &str) {
+        let fix = |text: &mut String| {
+            let Ok(mut e) = crate::formula::parser::parse_formula(text) else { return };
+            if self.expr(&mut e, own, target) {
+                let new = e.to_string();
+                if new != *text {
+                    *text = new;
+                }
+            }
+        };
+        for v in &mut rules.validations {
+            fix(&mut v.formula1);
+            fix(&mut v.formula2);
+        }
+        for f in &mut rules.formats {
+            match &mut f.rule {
+                CfRule::Formula(t) => fix(t),
+                CfRule::CellValue { formula1, formula2, .. } => {
+                    fix(formula1);
+                    fix(formula2);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn rules(&self, rules: &mut SheetRules) {
@@ -303,6 +333,16 @@ impl Workbook {
             }
         });
 
+        // Formulas inside validation and conditional-format rules, on every sheet.
+        for sh in self.sheets.values_mut() {
+            let own = sh.name().to_string();
+            let mut rules = sh.rules().clone();
+            s.rule_formulas(&mut rules, &own, &target);
+            if rules != *sh.rules() {
+                sh.set_rules(rules);
+            }
+        }
+
         let sh = self.sheets.get_mut(&id).expect("sheet exists");
         let cells: Vec<((u32, u32), CellInput)> = sh.take_cells();
         for ((c, r), input) in cells {
@@ -358,6 +398,30 @@ mod tests {
         assert_eq!(text(&wb, "Other", 0, 0), "=Sheet1!A5+1", "other sheets follow");
         assert_eq!(wb.value("Sheet1", 1, 0), Value::Number(6.0));
         assert_eq!(wb.value("Other", 0, 0), Value::Number(4.0));
+    }
+
+    #[test]
+    fn rule_formulas_follow_inserted_rows() {
+        use crate::model::rules::{CondFormat, Validation, ValidationKind};
+        let mut wb = book();
+        let mut rules = wb.sheet_rules("Sheet1").unwrap().clone();
+        let mut v = Validation::new(vec![Bounds::cell(3, 4)], ValidationKind::Custom);
+        v.formula1 = "$A$3>0".into();
+        let mut list = Validation::new(vec![Bounds::cell(3, 5)], ValidationKind::List);
+        list.formula1 = "\"Yes,No\"".into();
+        rules.validations = vec![v, list];
+        rules.formats = vec![CondFormat::new(vec![Bounds::cell(2, 0)], CfRule::Formula("$A1>$A$2".into()), Default::default())];
+        wb.set_sheet_rules("Sheet1", rules).unwrap();
+
+        wb.insert_rows("Sheet1", 1, 2).unwrap();
+        let r = wb.sheet_rules("Sheet1").unwrap();
+        assert_eq!(r.validations[0].formula1, "$A$5>0");
+        assert_eq!(r.validations[1].formula1, "\"Yes,No\"", "typed lists are left alone");
+        assert_eq!(r.formats[0].rule, CfRule::Formula("$A1>$A$4".into()));
+        assert_eq!(r.validations[0].ranges, vec![Bounds::cell(3, 6)]);
+
+        wb.delete_rows("Sheet1", 4, 1).unwrap();
+        assert_eq!(wb.sheet_rules("Sheet1").unwrap().validations[0].formula1, "#REF!>0");
     }
 
     #[test]
