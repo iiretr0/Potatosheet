@@ -1,6 +1,6 @@
 [package]
 name = "potatosheet"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "An open source, lightweight spreadsheet app built fully in Rust, with a desktop app and a terminal UI that open and save Excel files"
 readme = "README.md"
