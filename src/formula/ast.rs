@@ -140,6 +140,8 @@ pub enum BinOp {
     Le,
     Gt,
     Ge,
+    /// `:` between two references where one is computed, as in `A1:INDEX(…)`.
+    Range,
 }
 
 impl BinOp {
@@ -157,6 +159,7 @@ impl BinOp {
             BinOp::Le => "<=",
             BinOp::Gt => ">",
             BinOp::Ge => ">=",
+            BinOp::Range => ":",
         }
     }
 }

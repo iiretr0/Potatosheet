@@ -175,8 +175,9 @@ with them shows `#NAME?` there (the cached results are still in the file).
 
 ### Known limits
 
-* The range operator after a function call (`XLOOKUP(…):B5`) is not
-  parsed; `INDEX(…):B5` style formulas need rewriting.
+* The range operator works between a reference and any function that
+  returns one (`A1:INDEX(…)`, `INDEX(…):B5`, `XLOOKUP(…):B5`). If a side
+  is a computed value rather than a reference, the result is `#VALUE!`.
 * SQL subqueries cannot refer to the outer query (no correlated subqueries).
 * Spilled cells cannot be edited (as in Excel); typing in one blocks the
   array with `#SPILL!`.

@@ -355,6 +355,20 @@ impl<'a> Ev<'a> {
                 let v = self.eval(e, env);
                 self.map(&v, &|x| number_result(to_number(x).map(|n| n / 100.0)))
             }
+            Expr::Binary(BinOp::Range, a, b) => match (self.eval(a, env), self.eval(b, env)) {
+                // `A1:INDEX(…)`: the smallest range holding both references.
+                (Val::R(x), Val::R(y)) if x.sheet == y.sheet || y.sheet.is_none() || x.sheet.is_none() => {
+                    let bounds = Bounds {
+                        c0: x.bounds.c0.min(y.bounds.c0),
+                        r0: x.bounds.r0.min(y.bounds.r0),
+                        c1: x.bounds.c1.max(y.bounds.c1),
+                        r1: x.bounds.r1.max(y.bounds.r1),
+                    };
+                    Val::R(Area { sheet: x.sheet.or(y.sheet), bounds, whole_columns: x.whole_columns && y.whole_columns })
+                }
+                (Val::S(Value::Error(e)), _) | (_, Val::S(Value::Error(e))) => Val::err(e),
+                _ => Val::err(ErrorKind::Value),
+            },
             Expr::Binary(op, a, b) => {
                 let (a, b) = (self.eval(a, env), self.eval(b, env));
                 let op = *op;
@@ -747,6 +761,7 @@ pub(crate) fn binary(op: BinOp, a: &Value, b: &Value) -> Value {
         BinOp::Le => cmp(|o| o != Ordering::Greater),
         BinOp::Gt => cmp(|o| o == Ordering::Greater),
         BinOp::Ge => cmp(|o| o != Ordering::Less),
+        BinOp::Range => Value::Error(ErrorKind::Value),
     }
 }
 

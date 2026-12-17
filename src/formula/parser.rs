@@ -34,6 +34,8 @@ fn infix_bp(op: BinOp) -> (u8, u8) {
         BinOp::Add | BinOp::Sub => (5, 6),
         BinOp::Mul | BinOp::Div => (7, 8),
         BinOp::Pow => (9, 10),
+        // Binds tighter than everything else, as in Excel: `A1:INDEX(…)+1`.
+        BinOp::Range => (15, 16),
     }
 }
 
@@ -106,6 +108,7 @@ impl Parser {
             Token::Le => BinOp::Le,
             Token::Gt => BinOp::Gt,
             Token::Ge => BinOp::Ge,
+            Token::Colon => BinOp::Range,
             _ => return None,
         })
     }
@@ -168,12 +171,17 @@ impl Parser {
                 Expr::Paren(Box::new(inner))
             }
             Token::Ref(start) => {
-                if self.peek() == Some(&Token::Colon) {
+                // `A1:B2` is read here; `A1:INDEX(…)` is the range operator.
+                if self.peek() == Some(&Token::Colon) && matches!(self.tokens.get(self.pos + 1), Some(Token::Ref(_))) {
                     self.next();
                     match self.next() {
                         Some(Token::Ref(end)) => range(start, end)?,
                         _ => return Err(format!("Expected a cell after '{}:'", start)),
                     }
+                } else if self.peek() == Some(&Token::Colon)
+                    && matches!(self.tokens.get(self.pos + 1), Some(Token::Number(_) | Token::Text(_) | Token::Bool(_) | Token::Error(_)))
+                {
+                    return Err(format!("Expected a cell after '{}:'", start));
                 } else {
                     Expr::Ref(start)
                 }
@@ -305,6 +313,8 @@ mod tests {
         assert_eq!(parse_formula("TODAY()").unwrap(), Expr::Call("TODAY".into(), vec![]));
         assert_eq!(parse_formula("Data!A1:Data!B2").unwrap().to_string(), "Data!A1:B2");
         for src in [
+            "SUM(A1:INDEX(A:A,COUNTA(A:A)))",
+            "SUM(INDEX(A1:A3,2):A3)",
             "SUM(Sales[Amount])*Rate",
             "Sales[[#Headers],[Qty]]",
             "[@Qty]*2",

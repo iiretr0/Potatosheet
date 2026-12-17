@@ -1844,6 +1844,23 @@ mod tests {
     }
 
     #[test]
+    fn ranges_ending_in_a_function_follow_the_data() {
+        let mut wb = book(&[
+            ("A1", "1"),
+            ("A2", "2"),
+            ("A3", "3"),
+            ("B1", "=SUM(A1:INDEX(A:A,COUNTA(A:A)))"),
+            ("B2", "=SUM(INDEX(A1:A9,2):A3)"),
+        ]);
+        assert_eq!(get(&wb, "B1"), n(6.0));
+        assert_eq!(get(&wb, "B2"), n(5.0));
+        set(&mut wb, "A4", "10");
+        assert_eq!(get(&wb, "B1"), n(16.0));
+        set(&mut wb, "A3", "7");
+        assert_eq!(get(&wb, "B2"), n(9.0));
+    }
+
+    #[test]
     fn edits_flow_downstream() {
         let mut wb = book(&[("A1", "2"), ("A2", "=A1*10"), ("A3", "=A2+1"), ("B1", "=SUM(A1:A3)")]);
         assert_eq!(get(&wb, "A3"), n(21.0));
