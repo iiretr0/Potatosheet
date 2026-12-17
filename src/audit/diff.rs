@@ -247,7 +247,7 @@ impl<'a> Side<'a> {
     fn new(wb: &'a Workbook, sheet: &'a str) -> Self {
         let mut rows: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         if let Some(s) = wb.get_sheet(sheet) {
-            for (&(c, r), input) in s.iter_cells() {
+            for ((c, r), input) in s.iter_cells() {
                 if !matches!(input, CellInput::Empty) {
                     rows.entry(r).or_default().push(c);
                 }

@@ -350,6 +350,7 @@ impl Workbook {
                 sh.put(c, r, input);
             }
         }
+        sh.compact();
         let mut rules = sh.rules().clone();
         s.rules(&mut rules);
         sh.set_rules(rules);

@@ -328,7 +328,7 @@ impl Workbook {
         // Macros tell sheets apart by code name: the copy gets none.
         layout.code_name = None;
         copy.set_layout(layout);
-        for (&(col, row), input) in self.sheets[&src].iter_cells() {
+        for ((col, row), input) in self.sheets[&src].iter_cells() {
             copy.put(col, row, input.clone());
         }
         self.sheets.insert(id, copy);
@@ -544,7 +544,7 @@ impl Workbook {
 
         let mut cells = Vec::new();
         for (&id, sheet) in &self.sheets {
-            for (&(col, row), input) in sheet.iter_cells() {
+            for ((col, row), input) in sheet.iter_cells() {
                 if let CellInput::Formula(f) = input
                     && let Some(new) = rewrite(self, f, CellKey::new(id, col, row))
                 {
@@ -982,7 +982,7 @@ impl Workbook {
     fn recalculate_row_sensitive(&mut self, sheet: SheetId) {
         let mut seeds = Vec::new();
         for (&id, s) in &self.sheets {
-            for (&(col, row), input) in s.iter_cells() {
+            for ((col, row), input) in s.iter_cells() {
                 let Some((expr, dc, dr)) = input.as_formula().and_then(|f| f.parts()) else { continue };
                 let key = CellKey::new(id, col, row);
                 let (expr, dc, dr) = self.bound.get(&key).map_or((expr, dc, dr), |b| (b, 0, 0));
@@ -1367,6 +1367,9 @@ impl Workbook {
             }
         }
         if bulk {
+            if let Some(sheet) = self.sheets.get_mut(&id) {
+                sheet.compact();
+            }
             self.recalculate_all();
         } else {
             self.recalculate_after(&changed);
@@ -1444,7 +1447,7 @@ impl Workbook {
     fn formula_keys(&self) -> HashSet<CellKey> {
         let mut keys = HashSet::default();
         for (&id, sheet) in &self.sheets {
-            for (&(col, row), input) in sheet.iter_cells() {
+            for ((col, row), input) in sheet.iter_cells() {
                 if input.is_formula() {
                     keys.insert(CellKey::new(id, col, row));
                 }
@@ -1462,7 +1465,7 @@ impl Workbook {
         let mut entries = Vec::new();
         let mut bound = HashMap::default();
         for (&id, sheet) in &self.sheets {
-            for (&(col, row), input) in sheet.iter_cells() {
+            for ((col, row), input) in sheet.iter_cells() {
                 if let Some(f) = input.as_formula()
                     && let Some((expr, dc, dr)) = f.parts()
                 {

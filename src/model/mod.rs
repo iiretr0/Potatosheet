@@ -3,6 +3,7 @@
 
 pub mod address;
 pub mod cell;
+pub mod columns;
 pub mod chart;
 pub mod deps;
 pub mod fasthash;

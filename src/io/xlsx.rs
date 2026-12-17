@@ -131,7 +131,7 @@ enum Run {
 fn shared_runs(wb: &Workbook, name: &str, sheet: &crate::model::Sheet) -> std::collections::HashMap<(u32, u32), Run> {
     let mut cells: Vec<(u32, u32, usize)> = sheet
         .iter_cells()
-        .filter_map(|(&(c, r), input)| {
+        .filter_map(|((c, r), input)| {
             let f = input.as_formula()?;
             let id = f.shared_id()?;
             let (template, ..) = f.parts()?;

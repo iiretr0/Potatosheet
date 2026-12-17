@@ -789,7 +789,7 @@ impl AppState {
             .map(|s| {
                 s.iter_cells()
                     .filter(|((c, r), _)| (c0..=c1).contains(c) && (r0..=r1).contains(r) && !s.rules().filtered_rows.contains(r))
-                    .map(|(&(c, r), _)| (c, r, CellInput::Empty))
+                    .map(|((c, r), _)| (c, r, CellInput::Empty))
                     .collect()
             })
             .unwrap_or_default();

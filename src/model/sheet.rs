@@ -4,10 +4,9 @@
 //! [`Workbook`](super::workbook::Workbook) so the dependency graph and the
 //! calculated values always stay in step.
 
-use crate::model::fasthash::FastMap as HashMap;
-
 use crate::formula::ast::Bounds;
 use crate::model::cell::CellInput;
+use crate::model::columns::Columns;
 use crate::model::layout::{SheetFormats, SheetLayout};
 use crate::model::protection::SheetProtection;
 use crate::model::rules::SheetRules;
@@ -28,7 +27,7 @@ pub enum Visibility {
 #[derive(Debug, Clone)]
 pub struct Sheet {
     name: String,
-    cells: HashMap<(u32, u32), CellInput>,
+    cells: Columns,
     visibility: Visibility,
     /// Tab colour as RGB.
     tab_color: Option<[u8; 3]>,
@@ -46,7 +45,7 @@ impl Sheet {
     pub(crate) fn new(name: impl Into<String>) -> Self {
         Sheet {
             name: name.into(),
-            cells: HashMap::default(),
+            cells: Columns::default(),
             visibility: Visibility::Visible,
             tab_color: None,
             rules: SheetRules::default(),
@@ -122,15 +121,15 @@ impl Sheet {
 
     /// The cell's input, or `Empty`.
     pub fn get_input(&self, col: u32, row: u32) -> &CellInput {
-        self.cells.get(&(col, row)).unwrap_or(&EMPTY)
+        self.cells.get(col, row).unwrap_or(&EMPTY)
     }
 
     pub fn get(&self, col: u32, row: u32) -> Option<&CellInput> {
-        self.cells.get(&(col, row))
+        self.cells.get(col, row)
     }
 
-    /// Filled cells in no particular order.
-    pub fn iter_cells(&self) -> impl Iterator<Item = (&(u32, u32), &CellInput)> {
+    /// Filled cells, column by column (no order to rely on).
+    pub fn iter_cells(&self) -> impl Iterator<Item = ((u32, u32), &CellInput)> {
         self.cells.iter()
     }
 
@@ -140,39 +139,21 @@ impl Sheet {
 
     /// Largest (col, row) that holds data, or `None` if the sheet is empty.
     pub fn used_extent(&self) -> Option<(u32, u32)> {
-        self.cells.keys().fold(None, |acc, &(c, r)| match acc {
-            None => Some((c, r)),
-            Some((mc, mr)) => Some((mc.max(c), mr.max(r))),
-        })
+        self.cells.extent()
     }
 
-    /// Filled cells inside `b`, sorted row by row. Picks whichever is cheaper:
-    /// probing every position, or filtering the filled cells.
+    /// Filled cells inside `b`, sorted row by row.
     pub fn cells_in(&self, b: Bounds) -> Vec<(u32, u32)> {
-        if b.area() <= self.cells.len() as u64 {
-            let mut out = Vec::new();
-            for r in b.r0..=b.r1 {
-                for c in b.c0..=b.c1 {
-                    if self.cells.contains_key(&(c, r)) {
-                        out.push((c, r));
-                    }
-                }
-            }
-            out
-        } else {
-            let mut out: Vec<(u32, u32)> = self.cells.keys().copied().filter(|&(c, r)| b.contains(c, r)).collect();
-            out.sort_unstable_by_key(|&(c, r)| (r, c));
-            out
-        }
+        self.cells.positions_in(b)
     }
 
     /// Store `input`; an `Empty` input removes the cell. Returns the old input.
     pub(crate) fn put(&mut self, col: u32, row: u32, mut input: CellInput) -> CellInput {
         let old = if input == CellInput::Empty {
-            self.cells.remove(&(col, row))
+            self.cells.remove(col, row)
         } else {
             self.share(col, row, &mut input);
-            self.cells.insert((col, row), input)
+            self.cells.insert(col, row, input)
         };
         old.unwrap_or_default()
     }
@@ -186,7 +167,7 @@ impl Sheet {
         }
         for (dc, dr) in [(0u32, 1u32), (1, 0)] {
             let (Some(c), Some(r)) = (col.checked_sub(dc), row.checked_sub(dr)) else { continue };
-            if let Some(CellInput::Formula(prev)) = self.cells.get_mut(&(c, r))
+            if let Some(CellInput::Formula(prev)) = self.cells.get_mut(c, r)
                 && f.share_with(prev, i64::from(dc), i64::from(dr))
             {
                 return;
@@ -197,22 +178,31 @@ impl Sheet {
     /// Share formulas again after cells moved (rows or columns inserted or
     /// deleted, a sort): moving gives every formula its own copy.
     pub(crate) fn reshare(&mut self) {
-        let mut keys: Vec<(u32, u32)> = self.cells.iter().filter(|(_, c)| matches!(c, CellInput::Formula(f) if !f.is_shared())).map(|(k, _)| *k).collect();
+        let mut keys: Vec<(u32, u32)> =
+            self.cells.iter().filter(|(_, c)| matches!(c, CellInput::Formula(f) if !f.is_shared())).map(|(k, _)| k).collect();
         keys.sort_unstable();
         for (col, row) in keys {
-            if let Some(mut input) = self.cells.remove(&(col, row)) {
-                self.share(col, row, &mut input);
-                self.cells.insert((col, row), input);
+            // Lift the cell out while it looks at its neighbours, then put it back.
+            let Some(slot) = self.cells.get_mut(col, row) else { continue };
+            let mut input = std::mem::take(slot);
+            self.share(col, row, &mut input);
+            if let Some(slot) = self.cells.get_mut(col, row) {
+                *slot = input;
             }
         }
     }
 
     /// Every cell, leaving the sheet empty.
     pub(crate) fn take_cells(&mut self) -> Vec<((u32, u32), CellInput)> {
-        std::mem::take(&mut self.cells).into_iter().collect()
+        self.cells.take_all()
     }
 
-    pub(crate) fn formulas_mut(&mut self) -> impl Iterator<Item = (&(u32, u32), &mut CellInput)> {
+    /// Give back memory left over from growing (after a big load).
+    pub(crate) fn compact(&mut self) {
+        self.cells.shrink();
+    }
+
+    pub(crate) fn formulas_mut(&mut self) -> impl Iterator<Item = ((u32, u32), &mut CellInput)> {
         self.cells.iter_mut().filter(|(_, c)| c.is_formula())
     }
 }
