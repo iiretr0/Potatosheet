@@ -241,8 +241,7 @@ impl Columns {
             return out;
         }
         let last = (b.c1 as usize).min(self.cols.len() - 1);
-        for c in (b.c0 as usize)..=last {
-            let col = &self.cols[c];
+        for (c, col) in self.cols.iter().enumerate().take(last + 1).skip(b.c0 as usize) {
             let (mut bi, mut i) = col.lower_bound(b.r0);
             'column: while let Some(block) = col.blocks.get(bi) {
                 while let Some(&r) = block.rows.get(i) {

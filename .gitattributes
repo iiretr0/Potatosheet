@@ -1,0 +1,2 @@
+# Config examples are compared byte for byte by tests, so keep LF on every OS.
+configs/*.toml text eol=lf
