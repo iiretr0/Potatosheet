@@ -194,15 +194,16 @@ impl SharedStrings {
 
 /// One `<c>` element for a value (cached formula result or constant).
 fn value_cell(out: &mut String, cell: &str, formula: Option<FormulaXml>, value: &Value, strings: &mut SharedStrings) {
-    let (f, r) = match formula {
-        None => (String::new(), cell.to_string()),
-        Some(FormulaXml::Plain(f)) => (format!("<f>{}</f>", xml::text(f, true)), cell.to_string()),
-        Some(FormulaXml::Spill(f, b)) => (
-            format!("<f t=\"array\" ref=\"{}\">{}</f>", range_ref(&b), xml::text(f, true)),
-            format!("{}\" cm=\"1", cell),
-        ),
-        Some(FormulaXml::SharedFirst(f, si, b)) => (format!("<f t=\"shared\" ref=\"{}\" si=\"{}\">{}</f>", range_ref(&b), si, xml::text(f, true)), cell.to_string()),
-        Some(FormulaXml::Shared(si)) => (format!("<f t=\"shared\" si=\"{}\"/>", si), cell.to_string()),
+    let spill_cell;
+    let (f, r): (String, &str) = match formula {
+        None => (String::new(), cell),
+        Some(FormulaXml::Plain(f)) => (format!("<f>{}</f>", xml::text(f, true)), cell),
+        Some(FormulaXml::Spill(f, b)) => {
+            spill_cell = format!("{}\" cm=\"1", cell);
+            (format!("<f t=\"array\" ref=\"{}\">{}</f>", range_ref(&b), xml::text(f, true)), &spill_cell)
+        }
+        Some(FormulaXml::SharedFirst(f, si, b)) => (format!("<f t=\"shared\" ref=\"{}\" si=\"{}\">{}</f>", range_ref(&b), si, xml::text(f, true)), cell),
+        Some(FormulaXml::Shared(si)) => (format!("<f t=\"shared\" si=\"{}\"/>", si), cell),
     };
     let formula = (!f.is_empty()).then_some(());
     let _ = match value {
@@ -237,13 +238,14 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
     let tables = wb.tables();
     let mut strings = SharedStrings::default();
     let mut zip = ZipWriter::new();
-    let mut sheet_parts = Vec::new();
+    let mut sheet_parts: Vec<(String, Part)> = Vec::new();
     let mut table_no = 0usize;
     let mut any_spill = false;
     let mut dxfs = Dxfs::default();
     let mut filter_names = Vec::new();
     let mut comment_parts = Vec::new();
     let mut xfs = XfTable::new();
+    let mut col_names: Vec<String> = Vec::new();
     let mut drawing_parts: Vec<usize> = Vec::new();
     let mut image_kinds: Vec<&'static str> = Vec::new();
     let mut image_no = 1usize;
@@ -333,6 +335,9 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
         rows.extend(xlsx_layout::rows_with_layout(layout, formats).into_keys());
         let runs = if mode == ExportMode::Raw { shared_runs(wb, name, sheet) } else { Default::default() };
         let mut next_cell = 0usize;
+        let sid = wb.sheet_id(name);
+        let mut r_buf = String::new();
+        let mut packer = super::zip::PartPacker::default();
         for row in rows {
             let mut attrs = xlsx_layout::row_attrs(layout, formats, row, &mut |style| xfs.id(style, 0));
             if hidden.contains(&row) {
@@ -348,18 +353,29 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
             }
             let _ = write!(out, "<row r=\"{}\"{}>", row + 1, attrs);
             for &(col, row) in &cells[start..next_cell] {
-                let r = match xfs.id(formats.at(col, row), xlsx_review::cell_xf(rules, col, row)) {
-                    0 => cell_name(col, row),
-                    xf => format!("{}\" s=\"{}", cell_name(col, row), xf),
-                };
+                while col_names.len() <= col as usize {
+                    col_names.push(crate::model::address::col_label(col_names.len() as u32));
+                }
+                r_buf.clear();
+                let _ = write!(r_buf, "{}{}", col_names[col as usize], row + 1);
+                match xfs.id(formats.at(col, row), xlsx_review::cell_xf(rules, col, row)) {
+                    0 => {}
+                    xf => {
+                        let _ = write!(r_buf, "\" s=\"{}", xf);
+                    }
+                }
+                let r: &str = &r_buf;
                 if let Some(header) = headers.get(&(col, row)) {
                     let _ = write!(out, "<c r=\"{}\" t=\"s\"><v>{}</v></c>", r, strings.id(header));
                     continue;
                 }
-                let value = wb.value(name, col, row);
+                let value = match sid {
+                    Some(id) => wb.value_at(crate::model::deps::CellKey::new(id, col, row)),
+                    None => Value::Error(ErrorKind::Ref),
+                };
                 let run = if mode == ExportMode::Raw { runs.get(&(col, row)).copied() } else { None };
                 if let Some(Run::Rest(si)) = run {
-                    value_cell(&mut out, &r, Some(FormulaXml::Shared(si)), &value, &mut strings);
+                    value_cell(&mut out, r, Some(FormulaXml::Shared(si)), &value, &mut strings);
                     continue;
                 }
                 match sheet.get_input(col, row) {
@@ -375,22 +391,23 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
                                 (None, Some(Run::First(si, b))) => FormulaXml::SharedFirst(&text, si, b),
                                 (None, _) => FormulaXml::Plain(&text),
                             };
-                            value_cell(&mut out, &r, Some(xml), &value, &mut strings);
+                            value_cell(&mut out, r, Some(xml), &value, &mut strings);
                         }
                         // A formula from a file that PotatoSheet cannot read is
                         // written back as it came (Excel recalculates it on
                         // opening); one typed with a mistake is kept as text.
-                        None if f.is_from_file() => value_cell(&mut out, &r, Some(FormulaXml::Plain(&f.source())), &Value::Error(ErrorKind::Name), &mut strings),
-                        None => value_cell(&mut out, &r, None, &Value::Text(format!("={}", f.source())), &mut strings),
+                        None if f.is_from_file() => value_cell(&mut out, r, Some(FormulaXml::Plain(&f.source())), &Value::Error(ErrorKind::Name), &mut strings),
+                        None => value_cell(&mut out, r, None, &Value::Text(format!("={}", f.source())), &mut strings),
                     },
                     // A formatted cell without data is written empty.
                     _ if value == Value::Empty => {
                         let _ = write!(out, "<c r=\"{}\"/>", r);
                     }
-                    _ => value_cell(&mut out, &r, None, &value, &mut strings),
+                    _ => value_cell(&mut out, r, None, &value, &mut strings),
                 }
             }
             out.push_str("</row>");
+            packer.spill(&mut out);
         }
         out.push_str("</sheetData>");
         out.push_str(&xlsx_review::sheet_protection_xml(sheet.protection(), rules));
@@ -480,7 +497,7 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
             }
         }
         out.push_str("</worksheet>");
-        zip_later(&mut sheet_parts, format!("xl/worksheets/sheet{}.xml", i + 1), out);
+        sheet_parts.push((format!("xl/worksheets/sheet{}.xml", i + 1), Part::Packed(packer.finish(out.into_bytes()))));
         if !rels.is_empty() {
             zip_later(
                 &mut sheet_parts,
@@ -670,14 +687,23 @@ pub fn write(wb: &Workbook, active: &str, mode: ExportMode, macro_enabled: bool)
     let styles = xfs.xml(wb.styles(), &dxfs.xml());
     zip.add("xl/styles.xml", styles.as_bytes())?;
     for (path, content) in sheet_parts {
-        zip.add(&path, content.as_bytes())?;
+        match content {
+            Part::Text(t) => zip.add(&path, t.as_bytes())?,
+            Part::Packed(p) => zip.add_packed(&path, &p)?,
+        }
     }
     zip.add("xl/sharedStrings.xml", strings.xml().as_bytes())?;
     zip.finish()
 }
 
-fn zip_later(parts: &mut Vec<(String, String)>, path: String, content: String) {
-    parts.push((path, content));
+/// A part kept until the styles are known: text, or a worksheet already compressed.
+enum Part {
+    Text(String),
+    Packed(super::zip::PackedPart),
+}
+
+fn zip_later(parts: &mut Vec<(String, Part)>, path: String, content: String) {
+    parts.push((path, Part::Text(content)));
 }
 
 fn zip_table(zip: &mut ZipWriter, id: usize, t: &crate::model::TableInfo) -> Result<(), String> {

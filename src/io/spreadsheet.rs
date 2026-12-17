@@ -181,13 +181,45 @@ fn release_saved_spills(wb: &mut Workbook, sheet: &str, anchors: &[(u32, u32)]) 
 
 /// Load a spreadsheet file. Returns the workbook and notes about anything
 /// that could not be brought in.
+/// Reads every worksheet with `read` on another thread, in sheet order, and
+/// hands the results over one sheet at a time (so one at most waits in memory).
+type Book = calamine::Xlsx<std::io::BufReader<std::fs::File>>;
+fn sheet_feed<T: Send + 'static>(
+    path: &Path,
+    excel: &Sheets<std::io::BufReader<std::fs::File>>,
+    read: fn(&mut Book, &str) -> Result<T, String>,
+) -> Option<std::sync::mpsc::Receiver<Result<T, String>>> {
+    let names: Vec<String> = excel.sheets_metadata().iter().filter(|m| m.typ == SheetType::WorkSheet).map(|m| m.name.clone()).collect();
+    let path = path.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .spawn(move || {
+            let Ok(mut book) = calamine::open_workbook::<Book, _>(&path) else {
+                return;
+            };
+            for name in names {
+                if tx.send(read(&mut book, &name)).is_err() {
+                    return;
+                }
+            }
+        })
+        .ok()?;
+    Some(rx)
+}
+
 pub(crate) fn load(path: &Path) -> Result<(Workbook, Vec<String>), String> {
     let ods = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ods"));
     let mut excel = open_workbook_auto(path).map_err(|e| format!("Could not open '{}': {}", path.display(), e))?;
     // Formatting and rules come from a pass over each sheet's XML text.
     // Done first, while nothing else is in memory: on big sheets the text
     // alone is hundreds of megabytes.
-    let mut extras = matches!(excel, Sheets::Xlsx(_)).then(|| super::xlsx_rules::read(path));
+    let is_xlsx = matches!(excel, Sheets::Xlsx(_));
+    // The three passes over the file (rules, values, formulas) are independent.
+    // Values and formulas are read on helper threads, sheet by sheet, while
+    // this thread does the rules pass (which builds non-Send model types).
+    let value_feed = if is_xlsx { sheet_feed(path, &excel, |book, name| book.worksheet_range(name).map_err(|e| e.to_string())) } else { None };
+    let formula_feed = if is_xlsx { sheet_feed(path, &excel, |book, name| Ok(book.worksheet_formula(name).ok())) } else { None };
+    let mut extras = is_xlsx.then(|| super::xlsx_rules::read(path));
     let mut notes = Vec::new();
     let metadata = excel.sheets_metadata().to_vec();
     if metadata.is_empty() {
@@ -205,10 +237,15 @@ pub(crate) fn load(path: &Path) -> Result<(Workbook, Vec<String>), String> {
             notes.push(format!("'{}' is a chart or macro sheet and was not opened", meta.name));
             continue;
         }
-        let values = excel
-            .worksheet_range(&meta.name)
-            .map_err(|e| format!("Could not read sheet '{}': {}", meta.name, e))?;
-        let formulas = excel.worksheet_formula(&meta.name).ok();
+        let values = match value_feed.as_ref().map(|rx| rx.recv()) {
+            Some(Ok(sheet)) => sheet,
+            _ => excel.worksheet_range(&meta.name).map_err(|e| e.to_string()),
+        }
+        .map_err(|e| format!("Could not read sheet '{}': {}", meta.name, e))?;
+        let formulas = match formula_feed.as_ref().map(|rx| rx.recv()) {
+            Some(Ok(Ok(f))) => f,
+            _ => excel.worksheet_formula(&meta.name).ok(),
+        };
         wb.add_sheet(&meta.name)?;
         let (cells, anchors) = sheet_cells(&values, formulas.as_ref(), ods);
         contents.push((meta.name.clone(), cells, anchors));

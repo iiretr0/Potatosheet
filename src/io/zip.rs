@@ -10,27 +10,137 @@ use crate::settings::civil_from_days;
 
 /// CRC-32 (IEEE 802.3), as ZIP requires.
 fn crc32(data: &[u8]) -> u32 {
-    const fn table() -> [u32; 256] {
-        let mut t = [0u32; 256];
-        let mut i = 0;
-        while i < 256 {
-            let mut c = i as u32;
-            let mut k = 0;
-            while k < 8 {
-                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-                k += 1;
-            }
-            t[i] = c;
-            i += 1;
+    crc32fast::hash(data)
+}
+
+/// Parts at least this big are compressed in pieces on several threads.
+const PIECE: usize = 1 << 20;
+
+/// Raw DEFLATE of one piece. A piece that is not the last ends with a full
+/// flush: the output stops on a byte boundary and the next piece starts with
+/// an empty dictionary, so the pieces can simply be joined.
+fn deflate_piece(data: &[u8], last: bool) -> Vec<u8> {
+    use flate2::{Compress, Compression, FlushCompress};
+    let mut c = Compress::new(Compression::new(u32::from(LEVEL)), false);
+    let mut out = Vec::with_capacity(data.len() / 6 + 64);
+    let flush = if last { FlushCompress::Finish } else { FlushCompress::Full };
+    loop {
+        let from = c.total_in() as usize;
+        let status = c.compress_vec(&data[from..], &mut out, flush).expect("compressing in memory");
+        // zlib is finished with a flush when it stopped with room to spare.
+        let finished = if last { matches!(status, flate2::Status::StreamEnd) } else { c.total_in() as usize == data.len() && out.len() < out.capacity() };
+        if finished {
+            break;
         }
-        t
+        if out.len() == out.capacity() {
+            out.reserve(out.capacity() / 2 + 4096);
+        }
     }
-    static TABLE: [u32; 256] = table();
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc = TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+    out
+}
+
+/// An empty final block: ends a stream of full-flushed pieces.
+const DEFLATE_END: [u8; 2] = [0x03, 0x00];
+
+/// A part compressed while it was being written: the XML goes in a piece at a
+/// time, pieces are deflated on other threads (a few at once), and only the
+/// compressed bytes are kept, so a huge sheet never exists in memory whole.
+pub struct PartPacker {
+    crc: crc32fast::Hasher,
+    size: u64,
+    done: Vec<Vec<u8>>,
+    running: std::collections::VecDeque<std::thread::JoinHandle<Vec<u8>>>,
+    workers: usize,
+}
+
+/// The finished result of a `PartPacker`.
+pub struct PackedPart {
+    pieces: Vec<Vec<u8>>,
+    crc: u32,
+    size: u64,
+}
+
+impl Default for PartPacker {
+    fn default() -> Self {
+        PartPacker {
+            crc: crc32fast::Hasher::new(),
+            size: 0,
+            done: Vec::new(),
+            running: Default::default(),
+            workers: std::thread::available_parallelism().map_or(1, |n| n.get()),
+        }
     }
-    crc ^ 0xFFFF_FFFF
+}
+
+impl PartPacker {
+    /// Moves `text` into the packer once it is a piece long.
+    pub fn spill(&mut self, text: &mut String) {
+        if text.len() >= PIECE {
+            let piece = std::mem::replace(text, String::with_capacity(PIECE + (PIECE >> 4))).into_bytes();
+            self.push(piece);
+        }
+    }
+
+    pub fn push(&mut self, piece: Vec<u8>) {
+        if piece.is_empty() {
+            return;
+        }
+        self.crc.update(&piece);
+        self.size += piece.len() as u64;
+        while self.running.len() >= self.workers {
+            self.join_oldest();
+        }
+        match std::thread::Builder::new().spawn(move || deflate_piece(&piece, false)) {
+            Ok(h) => self.running.push_back(h),
+            Err(_) => unreachable_spawn(),
+        }
+    }
+
+    fn join_oldest(&mut self) {
+        if let Some(h) = self.running.pop_front() {
+            self.done.push(h.join().expect("compression does not panic"));
+        }
+    }
+
+    pub fn finish(mut self, last: Vec<u8>) -> PackedPart {
+        self.push(last);
+        while !self.running.is_empty() {
+            self.join_oldest();
+        }
+        self.done.push(DEFLATE_END.to_vec());
+        PackedPart { pieces: self.done, crc: self.crc.finalize(), size: self.size }
+    }
+}
+
+fn unreachable_spawn() -> ! {
+    panic!("could not start a compression thread")
+}
+
+/// Raw DEFLATE at `LEVEL`, using every core for big inputs.
+fn deflate(data: &[u8]) -> Vec<u8> {
+    if data.len() < 2 * PIECE {
+        return deflate_piece(data, true);
+    }
+    let pieces: Vec<&[u8]> = data.chunks(PIECE).collect();
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(pieces.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut done: Vec<Option<Vec<u8>>> = vec![None; pieces.len()];
+    let results = std::sync::Mutex::new(&mut done);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(piece) = pieces.get(i) else { break };
+                let packed = deflate_piece(piece, i + 1 == pieces.len());
+                results.lock().expect("no worker panics while holding the lock")[i] = Some(packed);
+            });
+        }
+    });
+    let mut out = Vec::with_capacity(done.iter().flatten().map(Vec::len).sum());
+    for d in done.into_iter().flatten() {
+        out.extend_from_slice(&d);
+    }
+    out
 }
 
 /// MS-DOS date and time fields for "now" (UTC).
@@ -90,7 +200,7 @@ impl ZipWriter {
         let offset = u32::try_from(self.out.len()).map_err(|_| "The file is too large (over 4 GB)".to_string())?;
         let crc = crc32(data);
         // Pictures are compressed already; small parts are not worth it.
-        let deflated = (data.len() > 256).then(|| miniz_oxide::deflate::compress_to_vec(data, LEVEL)).filter(|d| d.len() < data.len());
+        let deflated = (data.len() > 256).then(|| deflate(data)).filter(|d| d.len() < data.len());
         let (method, body): (u16, &[u8]) = match &deflated {
             Some(d) => (8, d),
             None => (0, data),
@@ -110,6 +220,30 @@ impl ZipWriter {
         self.out.extend_from_slice(name.as_bytes());
         self.out.extend_from_slice(body);
         self.entries.push(Entry { name: name.to_string(), crc, method, packed, size, offset });
+        Ok(())
+    }
+
+    /// Add a part that was compressed while being written.
+    pub fn add_packed(&mut self, name: &str, part: &PackedPart) -> Result<(), String> {
+        let size = u32::try_from(part.size).map_err(|_| format!("'{}' is too large for a ZIP file", name))?;
+        let packed = u32::try_from(part.pieces.iter().map(Vec::len).sum::<usize>()).map_err(|_| format!("'{}' is too large for a ZIP file", name))?;
+        let offset = u32::try_from(self.out.len()).map_err(|_| "The file is too large (over 4 GB)".to_string())?;
+        self.u32(0x0403_4b50);
+        self.u16(20);
+        self.u16(0x0800);
+        self.u16(8);
+        self.u16(self.time);
+        self.u16(self.date);
+        self.u32(part.crc);
+        self.u32(packed);
+        self.u32(size);
+        self.u16(name.len() as u16);
+        self.u16(0);
+        self.out.extend_from_slice(name.as_bytes());
+        for p in &part.pieces {
+            self.out.extend_from_slice(p);
+        }
+        self.entries.push(Entry { name: name.to_string(), crc: part.crc, method: 8, packed, size, offset });
         Ok(())
     }
 
@@ -318,5 +452,41 @@ mod tests {
         let eocd = bytes.len() - 22;
         assert_eq!(&bytes[eocd..eocd + 4], &[0x50, 0x4b, 0x05, 0x06]);
         assert_eq!(u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]), 2);
+    }
+}
+
+#[cfg(test)]
+mod piece_tests {
+    use super::*;
+
+    #[test]
+    fn big_parts_deflated_in_pieces_read_back() {
+        // Different content in every piece, so a broken join would show.
+        let mut data = Vec::new();
+        let mut x = 12345u64;
+        while data.len() < 5 * PIECE + 777 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            data.extend_from_slice(format!("<c r=\"A{}\"><v>{}</v></c>", x % 1000, x >> 40).as_bytes());
+        }
+        let packed = deflate(&data);
+        assert!(packed.len() < data.len());
+        let back = miniz_oxide::inflate::decompress_to_vec(&packed).unwrap();
+        assert!(back == data);
+        let mut z = ZipWriter::new();
+        z.add("a.xml", &data).unwrap();
+        z.add("tiny.txt", b"hi").unwrap();
+        let mut packer = PartPacker::default();
+        let mut text = String::new();
+        for chunk in data.chunks(300_000) {
+            text.push_str(std::str::from_utf8(chunk).unwrap());
+            packer.spill(&mut text);
+        }
+        let part = packer.finish(std::mem::take(&mut text).into_bytes());
+        z.add_packed("packed.xml", &part).unwrap();
+        let bytes = z.finish().unwrap();
+        let r = ZipReader::new(&bytes).unwrap();
+        assert!(r.read("packed.xml").unwrap().unwrap() == data);
+        assert!(r.read("a.xml").unwrap().unwrap() == data);
+        assert_eq!(r.read("tiny.txt").unwrap().unwrap(), b"hi");
     }
 }

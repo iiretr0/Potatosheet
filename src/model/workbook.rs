@@ -791,7 +791,7 @@ impl Workbook {
         }
     }
 
-    fn value_at(&self, key: CellKey) -> Value {
+    pub(crate) fn value_at(&self, key: CellKey) -> Value {
         let Some(sheet) = self.sheets.get(&key.sheet) else {
             return Value::Error(ErrorKind::Ref);
         };
