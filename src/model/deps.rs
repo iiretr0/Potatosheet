@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 
-use crate::model::fasthash::{FastMap as HashMap, FastSet as HashSet};
+use crate::model::fasthash::{FastMap as HashMap, FastSet as HashSet, WordMap};
 
 use crate::formula::ast::Bounds;
 
@@ -42,11 +42,35 @@ pub enum Target {
 /// Ranges spanning more columns than this are indexed in a single list.
 pub const WIDE_COLUMNS: u32 = 64;
 
+/// A cell as one word: sheet, column (14 bits) and row (20 bits). The two
+/// big maps below are keyed by it, which halves what each entry costs.
+fn pack(k: CellKey) -> u64 {
+    (u64::from(k.sheet & 0x3FFF_FFFF) << 34) | (u64::from(k.col & 0x3FFF) << 20) | u64::from(k.row & 0xF_FFFF)
+}
+
+fn unpack(w: u64) -> CellKey {
+    CellKey { sheet: (w >> 34) as SheetId, col: ((w >> 20) & 0x3FFF) as u32, row: (w & 0xF_FFFF) as u32 }
+}
+
+#[cfg(test)]
+mod pack_tests {
+    use super::*;
+    use crate::model::address::{MAX_COL, MAX_ROW};
+
+    #[test]
+    fn a_packed_cell_unpacks_to_itself() {
+        for k in [CellKey::new(0, 0, 0), CellKey::new(7, MAX_COL, MAX_ROW), CellKey::new(0x3FFF_FFFF, 5, 9), CellKey::new(1, 0, MAX_ROW)] {
+            assert_eq!(unpack(pack(k)), k);
+        }
+        assert_ne!(pack(CellKey::new(1, 2, 3)), pack(CellKey::new(1, 3, 2)));
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DepGraph {
     /// Exactly sized: a growing `Vec` would keep room for four.
-    precedents: HashMap<CellKey, Box<[Target]>>,
-    cell_readers: HashMap<CellKey, Readers>,
+    precedents: WordMap<Box<[Target]>>,
+    cell_readers: WordMap<Readers>,
     column_readers: HashMap<(SheetId, u32), Vec<(Bounds, CellKey)>>,
     wide_readers: Vec<(SheetId, Bounds, CellKey)>,
 }
@@ -56,13 +80,16 @@ pub struct DepGraph {
 #[derive(Debug, Clone)]
 enum Readers {
     One(CellKey),
-    Many(Vec<CellKey>),
+    /// Boxed so that the common case above keeps the entry small (16
+    /// bytes instead of 32, for millions of entries).
+    #[allow(clippy::box_collection)]
+    Many(Box<Vec<CellKey>>),
 }
 
 impl Readers {
     fn push(&mut self, k: CellKey) {
         match self {
-            Readers::One(a) => *self = Readers::Many(vec![*a, k]),
+            Readers::One(a) => *self = Readers::Many(Box::new(vec![*a, k])),
             Readers::Many(v) => v.push(k),
         }
     }
@@ -70,7 +97,7 @@ impl Readers {
     fn as_slice(&self) -> &[CellKey] {
         match self {
             Readers::One(a) => std::slice::from_ref(a),
-            Readers::Many(v) => v,
+            Readers::Many(v) => v.as_slice(),
         }
     }
 
@@ -108,7 +135,7 @@ impl DepGraph {
     }
 
     pub fn precedents(&self, cell: CellKey) -> &[Target] {
-        self.precedents.get(&cell).map(|t| &t[..]).unwrap_or(&[])
+        self.precedents.get(&pack(cell)).map(|t| &t[..]).unwrap_or(&[])
     }
 
     /// Replace what `cell` reads.
@@ -116,7 +143,7 @@ impl DepGraph {
         self.remove(cell);
         for t in &targets {
             match *t {
-                Target::Cell(k) => match self.cell_readers.entry(k) {
+                Target::Cell(k) => match self.cell_readers.entry(pack(k)) {
                     std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().push(cell),
                     std::collections::hash_map::Entry::Vacant(e) => {
                         e.insert(Readers::One(cell));
@@ -131,22 +158,22 @@ impl DepGraph {
             }
         }
         if !targets.is_empty() {
-            self.precedents.insert(cell, targets.into_boxed_slice());
+            self.precedents.insert(pack(cell), targets.into_boxed_slice());
         }
     }
 
     /// Forget everything `cell` reads (it is no longer a formula).
     pub fn remove(&mut self, cell: CellKey) {
-        let Some(old) = self.precedents.remove(&cell) else {
+        let Some(old) = self.precedents.remove(&pack(cell)) else {
             return;
         };
         for &t in old.iter() {
             match t {
                 Target::Cell(k) => {
-                    if let Some(readers) = self.cell_readers.get_mut(&k)
+                    if let Some(readers) = self.cell_readers.get_mut(&pack(k))
                         && !readers.remove(cell)
                     {
-                        self.cell_readers.remove(&k);
+                        self.cell_readers.remove(&pack(k));
                     }
                 }
                 Target::Area(_, b) if b.width() > WIDE_COLUMNS => self.wide_readers.retain(|&(_, _, d)| d != cell),
@@ -166,7 +193,7 @@ impl DepGraph {
 
     /// Formulas that read `cell` directly (may contain repeats).
     pub fn for_each_reader(&self, cell: CellKey, f: &mut dyn FnMut(CellKey)) {
-        if let Some(readers) = self.cell_readers.get(&cell) {
+        if let Some(readers) = self.cell_readers.get(&pack(cell)) {
             readers.as_slice().iter().copied().for_each(&mut *f);
         }
         if let Some(list) = self.column_readers.get(&(cell.sheet, cell.col)) {
@@ -191,13 +218,14 @@ impl DepGraph {
         if area.area() <= self.cell_readers.len() as u64 {
             for r in area.r0..=area.r1 {
                 for c in area.c0..=area.c1 {
-                    if let Some(list) = self.cell_readers.get(&CellKey::new(sheet, c, r)) {
+                    if let Some(list) = self.cell_readers.get(&pack(CellKey::new(sheet, c, r))) {
                         out.extend(list.as_slice().iter().copied());
                     }
                 }
             }
         } else {
-            for (k, list) in &self.cell_readers {
+            for (&w, list) in &self.cell_readers {
+                let k = unpack(w);
                 if k.sheet == sheet && area.contains(k.col, k.row) {
                     out.extend(list.as_slice().iter().copied());
                 }

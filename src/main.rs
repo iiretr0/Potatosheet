@@ -5,6 +5,9 @@ use potatosheet::cli::{Action, Cli};
 use potatosheet::settings::AppSettings;
 use potatosheet::ui::TerminalUI;
 
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     // `potatosheet calc …`, `diff`, `cat`, … run without the terminal UI.
     let args: Vec<String> = env::args().skip(1).collect();

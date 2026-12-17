@@ -96,7 +96,9 @@ impl Column {
                 // Past the end of a full last block: start a new one.
                 if self.blocks[bi].rows.len() >= BLOCK {
                     if at == BLOCK && bi + 1 == self.blocks.len() {
-                        self.blocks.push(Block::default());
+                        // A column that fills up goes on filling: allocate the
+                        // block whole instead of growing it by doubling.
+                        self.blocks.push(Block { rows: Vec::with_capacity(BLOCK), cells: Vec::with_capacity(BLOCK) });
                         bi += 1;
                         at = 0;
                     } else {

@@ -19,6 +19,9 @@ toml = "1.2.3"
 unicode-bidi = "0.3.18"
 # Scripts (the `scripting` feature): sandboxed, no file or network access.
 rhai = { version = "1", optional = true }
+# A memory allocator that hands freed memory back to the system sooner and
+# fragments less than the platform default: lower resident memory.
+mimalloc = { version = "0.1", default-features = false }
 
 # Small, fast release builds for slow machines.
 [profile.release]

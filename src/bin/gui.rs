@@ -2218,6 +2218,9 @@ impl PotatoApp {
     }
 }
 
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> eframe::Result<()> {
     use potatosheet::cli::{Action, Cli};
     let cli = match Cli::parse(std::env::args().skip(1)) {
