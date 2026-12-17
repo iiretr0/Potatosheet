@@ -136,7 +136,7 @@ pub(crate) struct Step {
 /// cells around (inserting or deleting rows and columns). Undo and redo
 /// swap it with the current one.
 #[derive(Clone)]
-struct BookSwap(std::rc::Rc<RefCell<Workbook>>, &'static str);
+struct BookSwap(std::rc::Rc<RefCell<Workbook>>, &'static str, usize);
 
 impl PartialEq for BookSwap {
     fn eq(&self, other: &Self) -> bool {
@@ -153,6 +153,10 @@ impl std::fmt::Debug for BookSwap {
 /// How many row and column inserts and deletes undo keeps (each holds a
 /// copy of the workbook).
 const BOOK_UNDO_LIMIT: usize = 12;
+
+/// ...and together they never hold more than this many cells (the newest
+/// step is always kept), so a huge workbook does not pile up copies.
+const BOOK_UNDO_CELLS: usize = 2_000_000;
 
 /// One undoable step: every cell it touched, with old and new content.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1294,6 +1298,14 @@ impl AppState {
     /// Run a change that moves cells (insert or delete rows or columns) as
     /// one undoable step.
     pub(crate) fn book_step(&mut self, what: &'static str, change: impl FnOnce(&mut Workbook) -> Result<(), String>) -> Result<(), String> {
+        self.check_book_step()?;
+        let before = self.workbook.clone();
+        change(&mut self.workbook)?;
+        self.push_book_step(what, before);
+        Ok(())
+    }
+
+    fn check_book_step(&mut self) -> Result<(), String> {
         if self.editing && !self.commit_edit() {
             return Err("Finish the entry first".to_string());
         }
@@ -1302,22 +1314,36 @@ impl AppState {
             self.protection_alert = Some(e.clone());
             return Err(e);
         }
-        let before = self.workbook.clone();
-        change(&mut self.workbook)?;
+        Ok(())
+    }
+
+    /// Record a step that swapped the whole workbook; `before` is how it was.
+    fn push_book_step(&mut self, what: &'static str, before: Workbook) {
         self.trace = None;
         self.evaluation = None;
-        let book = BookSwap(std::rc::Rc::new(RefCell::new(before)), what);
+        let weight = before.cell_total();
+        let book = BookSwap(std::rc::Rc::new(RefCell::new(before)), what, weight);
         self.undo_stack.push(Edit { book: Some(book), cursor: (self.cursor_col, self.cursor_row), ..Edit::default() });
         self.redo_stack.clear();
-        // Each of these steps keeps a copy of the workbook: keep a few.
-        let books: Vec<usize> = self.undo_stack.iter().enumerate().filter(|(_, e)| e.book.is_some()).map(|(i, _)| i).collect();
-        if books.len() > BOOK_UNDO_LIMIT {
-            let cut = books[books.len() - BOOK_UNDO_LIMIT - 1];
-            self.undo_stack.drain(..=cut);
+        // Each of these steps keeps a copy of the workbook: keep a few, and
+        // fewer when the workbook is big. The newest step is always kept.
+        let mut kept = 0usize;
+        let mut cells = 0usize;
+        let mut cut = None;
+        for (i, e) in self.undo_stack.iter().enumerate().rev() {
+            let Some(b) = &e.book else { continue };
+            if kept >= 1 && (kept >= BOOK_UNDO_LIMIT || cells + b.2 > BOOK_UNDO_CELLS) {
+                cut = Some(i);
+                break;
+            }
+            kept += 1;
+            cells += b.2;
+        }
+        if let Some(i) = cut {
+            self.undo_stack.drain(..=i);
         }
         self.mark_dirty();
         self.status_message = what.to_string();
-        Ok(())
     }
 
     /// Run a script on the workbook, starting on the current sheet, as one
@@ -1327,10 +1353,10 @@ impl AppState {
         let mut trial = self.workbook.clone();
         let done = crate::script::run(&mut trial, &self.sheet_name, source)?;
         if done.changed {
-            self.book_step("Ran script", move |wb| {
-                *wb = trial;
-                Ok(())
-            })?;
+            self.check_book_step()?;
+            // The old workbook becomes the undo copy: no third copy is made.
+            let before = std::mem::replace(&mut self.workbook, trial);
+            self.push_book_step("Ran script", before);
             if !self.workbook.has_sheet(&self.sheet_name) {
                 self.show_some_visible_sheet();
             }
@@ -1980,6 +2006,42 @@ mod tests {
         state.undo();
         assert_eq!(state.raw_cell_text(0, 0), "1");
         assert_eq!(state.raw_cell_text(1, 1), "2");
+    }
+
+    fn book_steps(state: &AppState) -> usize {
+        state.undo_stack.iter().filter(|e| e.book.is_some()).count()
+    }
+
+    #[test]
+    fn row_undo_keeps_twelve_copies_of_a_small_book() {
+        let mut state = state_with(&[(0, 0, "1")]);
+        for _ in 0..15 {
+            state.insert_rows().unwrap();
+        }
+        assert_eq!(book_steps(&state), BOOK_UNDO_LIMIT);
+        for _ in 0..BOOK_UNDO_LIMIT {
+            state.undo();
+        }
+        assert_eq!(book_steps(&state), 0);
+    }
+
+    #[test]
+    fn row_undo_keeps_only_the_newest_copy_of_a_huge_book() {
+        let mut state = state_with(&[(0, 0, "1")]);
+        // Pretend each copy is as big as the whole budget.
+        state.insert_rows().unwrap();
+        for e in state.undo_stack.iter_mut() {
+            if let Some(b) = &mut e.book {
+                b.2 = BOOK_UNDO_CELLS;
+            }
+        }
+        state.insert_rows().unwrap();
+        state.insert_rows().unwrap();
+        assert!(book_steps(&state) <= 2, "{}", book_steps(&state));
+        assert!(book_steps(&state) >= 1);
+        assert_eq!(state.raw_cell_text(0, 3), "1");
+        state.undo();
+        assert_eq!(state.raw_cell_text(0, 2), "1", "the newest step still undoes");
     }
 
     #[test]

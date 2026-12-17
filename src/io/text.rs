@@ -137,6 +137,62 @@ pub fn parse(text: &str, delim: char) -> Result<Vec<Vec<String>>, String> {
     Ok(rows)
 }
 
+/// True when a quote is opened and never closed, which [`parse`] reports as
+/// an error. Quotes toggle, and `""` inside quotes toggles twice, so an odd
+/// number of quote characters is exactly the unclosed case.
+pub fn has_unclosed_quote(text: &str) -> bool {
+    text.bytes().filter(|&b| b == b'"').count() % 2 == 1
+}
+
+/// The rows of delimited text one at a time, split exactly as [`parse`]
+/// does, so a big file never holds every field in memory at once. An
+/// unclosed quote ends the rows early; check [`has_unclosed_quote`] first.
+pub fn rows(text: &str, delim: char) -> impl Iterator<Item = Vec<String>> + '_ {
+    let mut chars = text.chars().peekable();
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let mut row = Vec::new();
+        let mut field = String::new();
+        let mut in_quotes = false;
+        while let Some(ch) = chars.next() {
+            if in_quotes {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        field.push('"');
+                        chars.next();
+                    } else {
+                        in_quotes = false;
+                    }
+                } else {
+                    field.push(ch);
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_quotes = true,
+                c if c == delim => row.push(std::mem::take(&mut field)),
+                '\n' | '\r' => {
+                    if ch == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    row.push(field);
+                    return Some(row);
+                }
+                c => field.push(c),
+            }
+        }
+        done = true;
+        if in_quotes || (field.is_empty() && row.is_empty()) {
+            return None;
+        }
+        row.push(field);
+        Some(row)
+    })
+}
+
 fn parse_into(text: &str, delim: char, rows: &mut Vec<Vec<String>>, max_rows: usize) -> Result<(), String> {
     let mut row = Vec::new();
     let mut field = String::new();
@@ -204,6 +260,19 @@ pub fn encode_for_excel(text: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn streamed_rows_match_parse() {
+        for text in ["a,b\n1,2\n", "a,\"x,\"\"y\"\"\nz\"\r\n,\n\r\nlast", "", "\n", ",", "a,b\r\n\r\nc,d,e", "x\"y\"z,w\n1"] {
+            for delim in [',', ';'] {
+                let streamed: Vec<_> = super::rows(text, delim).collect();
+                assert_eq!(streamed, super::parse(text, delim).unwrap(), "{text:?}");
+            }
+        }
+        assert!(super::has_unclosed_quote("a,\"b"));
+        assert!(super::parse("a,\"b", ',').is_err());
+        assert!(!super::has_unclosed_quote("a,\"b\"\"c\"\n"));
+    }
+
     use super::*;
 
     #[test]

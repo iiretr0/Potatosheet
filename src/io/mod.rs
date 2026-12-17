@@ -173,15 +173,20 @@ fn import_delimited(workbook: &mut Workbook, sheet_name: &str, text: &str, prefe
     let delim = sep.unwrap_or_else(|| text::sniff_delimiter(body, preferred));
     // A decimal comma can only be meant when commas do not separate columns.
     let rules = ParseRules { decimal_comma: rules.decimal_comma && delim != ',', ..*rules };
-    let rows = text::parse(body, delim)?;
+    if text::has_unclosed_quote(body) {
+        return Err("A quoted field is never closed (a \" is missing)".to_string());
+    }
     workbook.ensure_sheet(sheet_name)?;
-    let cells = rows.iter().enumerate().flat_map(|(r, row)| {
-        row.iter()
+    // Rows are read as they are stored, so a big file never holds every
+    // field as text next to the cells made from them.
+    let cells = text::rows(body, delim).enumerate().flat_map(|(r, row)| {
+        row.into_iter()
             .enumerate()
             .filter(|(_, field)| !field.is_empty())
-            .map(move |(c, field)| (c as u32, r as u32, CellInput::parse_with(field, &rules)))
+            .map(move |(c, field)| (c as u32, r as u32, CellInput::parse_with(&field, &rules)))
+            .collect::<Vec<_>>()
     });
-    workbook.set_cells(sheet_name, cells.collect::<Vec<_>>())?;
+    workbook.set_cells(sheet_name, cells)?;
     Ok(delim)
 }
 

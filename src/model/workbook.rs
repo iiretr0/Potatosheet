@@ -1104,6 +1104,11 @@ impl Workbook {
     }
 
     /// Largest (col, row) holding data on a sheet, spilled values included.
+    /// How many cells are filled, on every sheet.
+    pub fn cell_total(&self) -> usize {
+        self.sheets.values().map(|s| s.cell_count()).sum()
+    }
+
     pub fn used_extent(&self, sheet: &str) -> Option<(u32, u32)> {
         let id = self.sheet_id(sheet)?;
         let mut extent = self.sheets[&id].used_extent();
