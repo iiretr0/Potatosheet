@@ -58,7 +58,9 @@ PotatoSheet is an open source, lightweight spreadsheet app written entirely in R
 
 ## Getting started
 
-You need a recent stable [Rust toolchain](https://rustup.rs) (2024 edition).
+**Download:** ready-made builds for Linux, macOS and Windows are attached to each [release](https://github.com/iiretr0/Potatosheet/releases). Unpack one and run `potatosheet-gui` (the desktop app) or `potatosheet` (terminal and command line). The builds are not code-signed yet, so macOS and Windows will ask you to confirm the first launch.
+
+**Or build it yourself.** You need a recent stable [Rust toolchain](https://rustup.rs) (2024 edition).
 
 ```bash
 # clone this repository, then:
