@@ -2220,6 +2220,7 @@ impl PotatoApp {
 
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+potatosheet::mimalloc_commit_lazily!();
 
 fn main() -> eframe::Result<()> {
     use potatosheet::cli::{Action, Cli};

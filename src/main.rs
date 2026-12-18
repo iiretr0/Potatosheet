@@ -7,6 +7,7 @@ use potatosheet::ui::TerminalUI;
 
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+potatosheet::mimalloc_commit_lazily!();
 
 fn main() {
     // `potatosheet calc …`, `diff`, `cat`, … run without the terminal UI.

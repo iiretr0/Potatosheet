@@ -365,7 +365,8 @@ impl<'a> ZipReader<'a> {
 
     /// The bytes of `name` as text.
     pub fn read_text(&self, name: &str) -> Result<Option<String>, String> {
-        Ok(self.read(name)?.map(|b| String::from_utf8_lossy(&b).into_owned()))
+        // Valid UTF-8 (the usual case) becomes the string without a copy.
+        Ok(self.read(name)?.map(|b| String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())))
     }
 }
 
