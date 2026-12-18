@@ -50,18 +50,21 @@ pub fn gamma(x: f64) -> f64 {
 
 /// The error function.
 pub fn erf(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
     if x.abs() < 2.5 {
-        // Maclaurin series: converges quickly here.
+        // Maclaurin series: converges quickly here (under 60 terms). At
+        // x = 0 every term is 0, so the stop test must allow equality.
         let mut sum = x;
         let mut term = x;
         let x2 = x * x;
-        let mut n = 0.0;
-        loop {
-            n += 1.0;
+        for n in 1..200 {
+            let n = f64::from(n);
             term *= -x2 / n;
             let add = term / (2.0 * n + 1.0);
             sum += add;
-            if add.abs() < 1e-17 * sum.abs() {
+            if add.abs() <= 1e-17 * sum.abs() {
                 break;
             }
         }
@@ -332,6 +335,10 @@ mod tests {
         close(ln_gamma(100.0), 359.134_205_369_575_4, 1e-14);
         close(erf(0.5), 0.520_499_877_813_046_5, 1e-15);
         close(erf(3.0), 0.999_977_909_503_001_4, 1e-15);
+        // x = 0 once looped forever: every series term is 0.
+        assert_eq!(erf(0.0), 0.0);
+        assert_eq!(erfc(0.0), 1.0);
+        assert!(erf(f64::NAN).is_nan());
         close(erfc(5.0), 1.537_459_794_428_034_8e-12, 1e-12);
         close(norm_cdf(1.96), 0.975_002_104_851_780, 1e-14);
         close(norm_inv(0.975), 1.959_963_984_540_054, 1e-13);
