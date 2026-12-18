@@ -112,7 +112,10 @@ pub fn show(dialog: &mut SettingsDialog, state: &mut AppState, ctx: &egui::Conte
                     }
                 }
             });
-            ui.separator();
+            // A plain separator here takes all the height left in the area,
+            // which egui sizes from last frame: the window then grows every
+            // frame. Give it the page's height instead.
+            ui.add_sized([6.0, body_height], egui::Separator::default().vertical());
             ui.vertical(|ui| {
                 egui::ScrollArea::vertical()
                     .id_salt(("settings_page", dialog.section as u8))
