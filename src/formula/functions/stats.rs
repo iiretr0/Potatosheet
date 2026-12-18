@@ -186,12 +186,26 @@ pub(super) fn call(name: &str, a: &Args) -> Option<Val> {
             if !(0.0..=1.0).contains(&p) || k1 < 0.0 || k1 > n || k2 < k1 || k2 > n {
                 return Err(ErrorKind::Num);
             }
+            if k2 - k1 > TERM_LIMIT {
+                // Too many terms to list: take the difference of the two CDFs.
+                let below = if k1 == 0.0 { 0.0 } else { binom_cdf(k1 - 1.0, n, p) };
+                return num((binom_cdf(k2, n, p) - below).clamp(0.0, 1.0));
+            }
             num(Sum::of(&(k1 as u64..=k2 as u64).map(|k| binom_pmf(k as f64, n, p)).collect::<Vec<_>>()))
         }),
         "BINOM.INV" => lift(a, 3, 3, |s| {
             let (n, p, alpha) = (s.num(0)?.trunc(), s.num(1)?, s.num(2)?);
             if n < 0.0 || !(0.0..=1.0).contains(&p) || !(0.0..=1.0).contains(&alpha) {
                 return Err(ErrorKind::Num);
+            }
+            if n > TERM_LIMIT {
+                // The smallest k whose CDF reaches alpha, by bisection.
+                let (mut lo, mut hi) = (0.0_f64, n);
+                while hi - lo > 1.0 {
+                    let mid = ((lo + hi) / 2.0).floor();
+                    if binom_cdf(mid, n, p) >= alpha * (1.0 - 1e-15) { hi = mid } else { lo = mid }
+                }
+                return num(if binom_cdf(lo, n, p) >= alpha * (1.0 - 1e-15) { lo } else { hi });
             }
             let mut cdf = 0.0;
             for k in 0..=n as u64 {
@@ -223,6 +237,9 @@ pub(super) fn call(name: &str, a: &Args) -> Option<Val> {
                 (ln_choose(big_k, k) + ln_choose(big_n - big_k, n - k) - ln_choose(big_n, n)).exp()
             };
             let lo = (n - (big_n - big_k)).max(0.0);
+            if cum && k - lo > TERM_LIMIT {
+                return Err(ErrorKind::Num);
+            }
             num(if cum { (lo as u64..=k as u64).map(|i| pmf(i as f64)).sum() } else { pmf(k) })
         }),
         "GAMMA" => lift(a, 1, 1, |s| {
@@ -1008,6 +1025,10 @@ fn ifs_values(a: &Args) -> R<Vec<f64>> {
     Ok(xs)
 }
 
+/// Above this many terms a sum is not added up one by one: it would freeze
+/// the app (and past 2^53 never end).
+const TERM_LIMIT: f64 = 1e7;
+
 fn binom_pmf(k: f64, n: f64, p: f64) -> f64 {
     if p == 0.0 {
         return if k == 0.0 { 1.0 } else { 0.0 };
@@ -1517,5 +1538,18 @@ mod tests {
         assert_eq!(g.eval("COUNTIF(B1:B10, \"\")"), n(6.0));
         assert_eq!(g.eval("COUNTIF(B1:B10, \"<>\")"), n(4.0));
         assert_eq!(g.eval("COUNTIF(5, 5)"), err(ErrorKind::Value));
+    }
+
+    #[test]
+    fn huge_binomial_inputs_finish() {
+        let g = Grid::default();
+        // Whole range: the probabilities add up to 1.
+        close6(g.eval("BINOM.DIST.RANGE(1E+12, 0.5, 0, 1E+12)"), 1.0);
+        close6(g.eval("BINOM.DIST.RANGE(1E+8, 0.5, 0, 5E+7)"), 0.500_039_894);
+        // The median of a fair binomial is n/2.
+        close(g.eval("BINOM.INV(1E+12, 0.5, 0.5)"), 5e11);
+        // Small n still adds term by term, as before.
+        close(g.eval("BINOM.INV(6, 0.5, 0.75)"), 4.0);
+        assert_eq!(g.eval("HYPGEOM.DIST(5E+7, 1E+8, 1E+15, 2E+15, TRUE)"), err(ErrorKind::Num));
     }
 }

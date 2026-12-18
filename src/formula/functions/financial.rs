@@ -183,6 +183,13 @@ fn cumulative(r: f64, n: f64, v: f64, start: f64, end: f64, t: f64, interest: bo
         return Err(ErrorKind::Num);
     }
     let p = pmt(r, n, v, 0.0, t)?;
+    let periods = end - start + 1.0;
+    if periods > LOOP_LIMIT {
+        // Too many periods to add one by one (past 2^53 `per += 1` would
+        // never end): sum the geometric series instead.
+        let i = cumulative_interest(r, v, p, start, end, t);
+        return num(if interest { i } else { p * periods - i });
+    }
     let mut total = 0.0;
     let mut per = start;
     while per <= end {
@@ -191,6 +198,27 @@ fn cumulative(r: f64, n: f64, v: f64, start: f64, end: f64, t: f64, interest: bo
         per += 1.0;
     }
     num(total)
+}
+
+/// Above this many periods, `cumulative` uses the closed form.
+const LOOP_LIMIT: f64 = 1e6;
+
+/// The interest paid in periods `start..=end`, in closed form: the sum of
+/// what `ipmt` gives for each period (r > 0).
+fn cumulative_interest(r: f64, v: f64, p: f64, start: f64, end: f64, t: f64) -> f64 {
+    let g = 1.0 + r;
+    // g^a + g^(a+1) + … + g^(a+m-1)
+    let geo = |a: f64, m: f64| g.powf(a) * (g.powf(m) - 1.0) / r;
+    if t == 1.0 {
+        // Period 1 has no interest; period k pays r·(fv(k-2) − p).
+        let first = start.max(2.0);
+        let m = (end - first + 1.0).max(0.0);
+        -((r * v + p * g) * geo(first - 2.0, m) - p * m)
+    } else {
+        // Period k pays r·fv(k-1).
+        let m = end - start + 1.0;
+        -((r * v + p) * geo(start - 1.0, m) - p * m)
+    }
 }
 
 /// Solve f(x) = 0 by Newton's method from `guess`, falling back to
@@ -477,5 +505,35 @@ mod tests {
         close(g.eval("VDB(2400, 300, 120, 6, 18)"), 396.306_053_264_5);
         close(g.eval("VDB(2400, 300, 120, 6, 18, 1.5)"), 311.808_936_658_7);
         close(g.eval("VDB(2400, 300, 10, 0, 0.875, 1.5)"), 315.0);
+    }
+
+    #[test]
+    fn cumulative_closed_form_matches_period_sums() {
+        for t in [0.0, 1.0] {
+            for (start, end) in [(1.0, 1.0), (1.0, 360.0), (13.0, 24.0), (2.0, 2.0), (100.0, 250.0)] {
+                let (r, n, v) = (0.09 / 12.0, 360.0, 125_000.0);
+                let p = super::pmt(r, n, v, 0.0, t).unwrap();
+                let mut looped = 0.0;
+                let mut per = start;
+                while per <= end {
+                    looped += super::ipmt(r, per, n, v, 0.0, t).unwrap();
+                    per += 1.0;
+                }
+                let closed = super::cumulative_interest(r, v, p, start, end, t);
+                assert!((closed - looped).abs() <= 1e-9 * looped.abs().max(1.0), "t={t} {start}..{end}: {closed} vs {looped}");
+            }
+        }
+    }
+
+    #[test]
+    fn huge_period_counts_finish() {
+        // Past 2^53 adding 1 to the period no longer changes it.
+        // The growth factor overflows there, so any answer will do: it must return.
+        let g = Grid::default();
+        g.eval("CUMIPMT(0.01, 1E+17, 1000, 1, 1E+17, 0)");
+        g.eval("CUMPRINC(0.01, 1E+17, 1000, 1, 1E+17, 1)");
+        // Over a whole loan the principal repaid is the amount borrowed.
+        close(g.eval("CUMPRINC(1E-9, 1E+8, 1000, 1, 1E+8, 0)"), -1000.0);
+        close(g.eval("CUMPRINC(1E-9, 1E+8, 1000, 1, 1E+8, 1)"), -1000.0);
     }
 }
