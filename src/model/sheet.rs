@@ -143,6 +143,11 @@ impl Sheet {
     }
 
     /// Filled cells inside `b`, sorted row by row.
+    /// The filled cells of one column between two rows, in row order.
+    pub(crate) fn each_in_column(&self, col: u32, r0: u32, r1: u32, visit: &mut dyn FnMut(u32, &CellInput) -> bool) {
+        self.cells.each_in_column(col, r0, r1, visit)
+    }
+
     pub fn cells_in(&self, b: Bounds) -> Vec<(u32, u32)> {
         self.cells.positions_in(b)
     }

@@ -1,6 +1,6 @@
 //! Logical functions, LET and LAMBDA, and the LAMBDA helpers (MAP, REDUCE…).
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::formula::ast::Expr;
 use crate::formula::eval::{bind, compare, lookup, to_bool, Lambda, Val};
@@ -235,7 +235,7 @@ fn lambda(a: &Args) -> R<Val> {
         }
         params.push(p);
     }
-    Ok(Val::L(Rc::new(Lambda { params, body: a.exprs[n].clone(), env: a.env.clone(), shift: a.ev.shift() })))
+    Ok(Val::L(Arc::new(Lambda { params, body: a.exprs[n].clone(), env: a.env.clone(), shift: a.ev.shift() })))
 }
 
 impl Args<'_> {
@@ -269,7 +269,7 @@ fn map(a: &Args) -> R<Val> {
         return Err(ErrorKind::Value);
     }
     let f = a.lambda(a.len() - 1)?;
-    let arrays: Vec<Rc<Array>> = (0..a.len() - 1).map(|i| a.array(i)).collect::<R<_>>()?;
+    let arrays: Vec<Arc<Array>> = (0..a.len() - 1).map(|i| a.array(i)).collect::<R<_>>()?;
     if f.params.len() != arrays.len() {
         return Err(ErrorKind::Value);
     }
@@ -321,7 +321,7 @@ fn by_line(a: &Args, rows: bool) -> R<Val> {
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let line = if rows { data.slice(i, 0, 1, data.cols())? } else { data.slice(0, i, data.rows(), 1)? };
-        out.push(one(a.ev, a.ev.call(&f, vec![Val::A(Rc::new(line))])));
+        out.push(one(a.ev, a.ev.call(&f, vec![Val::A(Arc::new(line))])));
     }
     Ok(if rows { arr(n, 1, out) } else { arr(1, n, out) })
 }

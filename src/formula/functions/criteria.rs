@@ -2,7 +2,7 @@
 //! COUNTIFS, AVERAGEIFS, MAXIFS, DSUM-style functions and MATCH wildcards.
 
 use std::cmp::Ordering;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::formula::eval::{compare, numbers_equal, Val};
 use crate::formula::functions::{Args, R};
@@ -234,7 +234,7 @@ pub(crate) struct Conditions {
 
 /// One range argument of an *IFS function as data, and how many rows of it
 /// lie below the data that was read.
-pub(crate) fn range_data(a: &Args, i: usize) -> R<(Rc<Array>, u64)> {
+pub(crate) fn range_data(a: &Args, i: usize) -> R<(Arc<Array>, u64)> {
     match a.val(i) {
         Val::R(area) => {
             let clipped = a.ev.clip(&area)?;

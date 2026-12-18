@@ -2,7 +2,7 @@
 //! (FILTER, SORT, UNIQUE, TAKE, VSTACK, …).
 
 use std::cmp::Ordering;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::formula::ast::{Bounds, Expr};
 use crate::formula::eval::{compare_text, numbers_equal, to_bool, to_number, Area, Val};
@@ -203,7 +203,7 @@ fn vhlookup(a: &Args, vertical: bool) -> R<Val> {
     // plus the cell found: a lookup over a million rows stays cheap.
     enum Table {
         Cells(Option<String>, Bounds),
-        Values(Rc<Array>),
+        Values(Arc<Array>),
     }
     let table = match a.val(1) {
         Val::R(area) => Table::Cells(area.sheet.clone(), a.ev.clip(&area)?),
@@ -663,7 +663,7 @@ fn sort(a: &Args) -> R<Val> {
     a.arity(1, 4)?;
     let x = a.array(0)?;
     let by_col = a.bool_or(3, false)?;
-    let x = if by_col { Rc::new(x.transpose()) } else { x };
+    let x = if by_col { Arc::new(x.transpose()) } else { x };
     let idx: Vec<usize> = if a.has(1) {
         a.array(1)?
             .values()
@@ -709,7 +709,7 @@ fn sortby(a: &Args) -> R<Val> {
         i += 2;
     }
     let by_col = by_col.unwrap_or(false);
-    let x = if by_col { Rc::new(x.transpose()) } else { x };
+    let x = if by_col { Arc::new(x.transpose()) } else { x };
     let width = x.cols();
     // Append the keys as extra columns, sort, then cut them off.
     let mut rows: Vec<Vec<Value>> = (0..x.rows())
@@ -735,7 +735,7 @@ fn unique(a: &Args) -> R<Val> {
     let x = a.array(0)?;
     let by_col = a.bool_or(1, false)?;
     let once = a.bool_or(2, false)?;
-    let x = if by_col { Rc::new(x.transpose()) } else { x };
+    let x = if by_col { Arc::new(x.transpose()) } else { x };
     let rows = rows_of(&x);
     let mut groups: Vec<(Vec<Value>, usize)> = Vec::new();
     // Hash on a normalised key for speed; confirm with rows_equal.
@@ -796,7 +796,7 @@ fn choose(a: &Args, rows: bool) -> R<Val> {
         return Err(ErrorKind::Value);
     }
     let x = a.array(0)?;
-    let x = if rows { x } else { Rc::new(x.transpose()) };
+    let x = if rows { x } else { Arc::new(x.transpose()) };
     let mut picked = Vec::new();
     for i in 1..a.len() {
         for v in a.array(i)?.values() {
@@ -815,7 +815,7 @@ fn choose(a: &Args, rows: bool) -> R<Val> {
 
 fn stack(a: &Args, vertical: bool) -> R<Val> {
     a.arity(1, 254)?;
-    let parts: Vec<Rc<Array>> = (0..a.len()).map(|i| a.array(i)).collect::<R<_>>()?;
+    let parts: Vec<Arc<Array>> = (0..a.len()).map(|i| a.array(i)).collect::<R<_>>()?;
     let na = Value::Error(ErrorKind::NA);
     if vertical {
         let width = parts.iter().map(|p| p.cols()).max().unwrap_or(1);

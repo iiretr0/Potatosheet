@@ -849,7 +849,7 @@ pub(crate) fn read(path: &Path) -> Result<Extras, String> {
         if let Some(rid) = layout.drawing.take() {
             let (pictures, objects) = sheet_drawing(&zip, &types, part, &rid, &layout.layout)?;
             layout.layout.pictures = pictures;
-            layout.layout.objects = objects.map(std::rc::Rc::new);
+            layout.layout.objects = objects.map(std::sync::Arc::new);
         }
         for r in raw_rels(&zip, part)? {
             let t = r.rel_type.rsplit('/').next().unwrap_or("");

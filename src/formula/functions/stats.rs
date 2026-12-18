@@ -2,7 +2,7 @@
 //! regression, conditional aggregates (the *IFS family), SUBTOTAL and
 //! AGGREGATE, and probability distributions.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::formula::eval::{numbers_equal, to_number, RowState, Val};
 use crate::formula::functions::criteria::{conditions, range_data, Criteria};
@@ -663,7 +663,7 @@ fn least_squares(xs: &[Vec<f64>], ys: &[f64], constant: bool) -> R<(Vec<f64>, f6
 /// Known y and x arguments of TREND/LINEST: y as a list, x as columns of
 /// predictors (one per column or row of x, matching y's orientation).
 /// Regression inputs: y values, x predictor columns, and the original y array.
-type RegressionData = (Vec<f64>, Vec<Vec<f64>>, Rc<Array>);
+type RegressionData = (Vec<f64>, Vec<Vec<f64>>, Arc<Array>);
 
 fn regression_data(a: &Args, log_y: bool) -> R<RegressionData> {
     let y_arr = a.array(0)?;
@@ -682,7 +682,7 @@ fn regression_data(a: &Args, log_y: bool) -> R<RegressionData> {
     let x_arr = if a.has(1) {
         a.array(1)?
     } else {
-        Rc::new(Array::new(ys.len(), 1, (1..=ys.len()).map(|i| Value::Number(i as f64)).collect())?)
+        Arc::new(Array::new(ys.len(), 1, (1..=ys.len()).map(|i| Value::Number(i as f64)).collect())?)
     };
     let as_num = |v: &Value| to_number(v).map_err(|_| ErrorKind::Value);
     let columns: Vec<Vec<f64>> = if x_arr.len() == ys.len() {

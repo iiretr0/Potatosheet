@@ -586,7 +586,7 @@ impl PotatoApp {
             ctx.load_texture(format!("picture-{}", key), color, TextureOptions::LINEAR)
         });
         // Pictures gone from the workbook and its undo history are let go.
-        self.textures.retain(|_, (data, _)| std::rc::Rc::strong_count(data) > 1);
+        self.textures.retain(|_, (data, _)| std::sync::Arc::strong_count(data) > 1);
         self.textures.insert(key, (pic.data.clone(), texture.clone()));
         texture
     }

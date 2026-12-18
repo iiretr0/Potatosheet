@@ -234,6 +234,21 @@ impl Columns {
         self.cols.iter_mut().enumerate().flat_map(|(c, col)| col.iter_mut().map(move |(r, cell)| ((c as u32, r), cell)))
     }
 
+    /// Visit the cells of column `col` from row `r0` to `r1`, in order,
+    /// until `visit` returns `false`.
+    pub fn each_in_column(&self, col: u32, r0: u32, r1: u32, visit: &mut dyn FnMut(u32, &CellInput) -> bool) {
+        let Some(column) = self.cols.get(col as usize) else { return };
+        let (first, mut i) = column.lower_bound(r0);
+        for block in &column.blocks[first.min(column.blocks.len())..] {
+            for (&r, cell) in block.rows[i..].iter().zip(&block.cells[i..]) {
+                if r > r1 || !visit(r, cell) {
+                    return;
+                }
+            }
+            i = 0;
+        }
+    }
+
     /// Positions of the cells inside `b`, row by row.
     pub fn positions_in(&self, b: Bounds) -> Vec<(u32, u32)> {
         let mut out = Vec::new();

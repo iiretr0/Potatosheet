@@ -5,10 +5,9 @@
 //! those cells and everything downstream of them, in dependency order. Values
 //! are cached, so reading any cell is a hash lookup.
 
-use std::cell::RefCell;
 use crate::model::fasthash::{FastMap as HashMap, FastSet as HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::formula::ast::{Bounds, CellRef, Expr, RangeRef, StructRef};
@@ -36,15 +35,66 @@ const BULK_EDIT: usize = 2_000;
 /// that keeps moving because of what it feeds stops here).
 const MAX_SPILL_PASSES: usize = 16;
 
+/// A wave of at least this many formulas is evaluated on several threads;
+/// below it, starting threads costs more than it saves.
+const PARALLEL_WAVE: usize = 4_096;
+/// Formulas evaluated per parallel step (bounds the results held at once).
+const PARALLEL_CHUNK: usize = 65_536;
+
 /// A dynamic-array result: the area it fills and its values.
 #[derive(Debug, Clone)]
 struct Spill {
     bounds: Bounds,
-    values: Rc<Array>,
+    values: Arc<Array>,
 }
 
 /// Files read by SQL(), kept until they change on disk.
-type FileCache = RefCell<HashMap<PathBuf, (Option<SystemTime>, Rc<Array>)>>;
+/// Results of formula cells, keyed by the packed cell (8 bytes, one hash
+/// step) rather than the three-field key.
+#[derive(Debug, Clone, Default)]
+struct Values(crate::model::fasthash::WordMap<Value>);
+
+impl Values {
+    fn get(&self, key: &CellKey) -> Option<&Value> {
+        self.0.get(&crate::model::deps::pack(*key))
+    }
+
+    fn insert(&mut self, key: CellKey, v: Value) {
+        self.0.insert(crate::model::deps::pack(key), v);
+    }
+
+    fn remove(&mut self, key: &CellKey) {
+        self.0.remove(&crate::model::deps::pack(*key));
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (CellKey, &Value)> {
+        self.0.iter().map(|(&w, v)| (crate::model::deps::unpack(w), v))
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&CellKey, &mut Value) -> bool) {
+        self.0.retain(|&w, v| keep(&crate::model::deps::unpack(w), v));
+    }
+}
+
+/// Tables read from files by SQL(), by path. Behind a lock so formulas can
+/// be evaluated on several threads.
+#[derive(Debug, Default)]
+struct FileCache(std::sync::Mutex<FileTables>);
+
+/// Path → (modification time when read, the table).
+type FileTables = HashMap<PathBuf, (Option<SystemTime>, Arc<Array>)>;
+
+impl FileCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, FileTables> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Clone for FileCache {
+    fn clone(&self) -> Self {
+        FileCache(std::sync::Mutex::new(self.lock().clone()))
+    }
+}
 
 /// Days between Excel's day 0 (1899-12-30) and 1970-01-01.
 const UNIX_EPOCH_SERIAL: f64 = 25_569.0;
@@ -55,7 +105,7 @@ pub struct Workbook {
     order: Vec<SheetId>,
     next_id: SheetId,
     /// Calculated results of formula cells.
-    values: HashMap<CellKey, Value>,
+    values: Values,
     graph: DepGraph,
     /// Formula cells that call TODAY() and so recalculate on every pass.
     volatile: HashSet<CellKey>,
@@ -70,7 +120,7 @@ pub struct Workbook {
     has_macros: bool,
     /// Macros, document properties and custom XML from the file, written
     /// back unchanged.
-    kept: Option<std::rc::Rc<crate::model::kept::KeptPackage>>,
+    kept: Option<std::sync::Arc<crate::model::kept::KeptPackage>>,
     /// Dynamic arrays by anchor cell.
     spills: HashMap<CellKey, Spill>,
     /// Cells filled by a spill (anchors excluded) → their anchor.
@@ -109,7 +159,7 @@ impl Workbook {
             sheets: HashMap::default(),
             order: Vec::new(),
             next_id: 0,
-            values: HashMap::default(),
+            values: Values::default(),
             graph: DepGraph::default(),
             volatile: HashSet::default(),
             today_override: None,
@@ -123,7 +173,7 @@ impl Workbook {
             spill_owner: HashMap::default(),
             blocked: HashMap::default(),
             base_dir: None,
-            file_cache: RefCell::new(HashMap::default()),
+            file_cache: FileCache::default(),
             generation: 0,
             structure_lock: None,
             styles: StyleTable::default(),
@@ -193,13 +243,13 @@ impl Workbook {
             if let Some(objects) = &layout.objects {
                 let mut changed = (**objects).clone();
                 changed.rename_sheet(&old_name, &new);
-                layout.objects = Some(std::rc::Rc::new(changed));
+                layout.objects = Some(std::sync::Arc::new(changed));
             }
             for pic in &mut layout.pictures {
                 if let Some(spec) = &pic.chart {
                     let mut changed = (**spec).clone();
                     changed.rename_sheet(&old_name, &new);
-                    pic.chart = Some(std::rc::Rc::new(changed));
+                    pic.chart = Some(std::sync::Arc::new(changed));
                 }
             }
             if layout != *sheet.layout() {
@@ -217,7 +267,7 @@ impl Workbook {
         if let Some(k) = &mut self.kept
             && !k.pivots.parts.is_empty()
         {
-            f(&mut std::rc::Rc::make_mut(k).pivots);
+            f(&mut std::sync::Arc::make_mut(k).pivots);
         }
     }
 
@@ -602,7 +652,7 @@ impl Workbook {
     }
 
     pub(crate) fn set_kept_package(&mut self, kept: crate::model::kept::KeptPackage) {
-        self.kept = (!kept.is_empty()).then(|| std::rc::Rc::new(kept));
+        self.kept = (!kept.is_empty()).then(|| std::sync::Arc::new(kept));
     }
 
     /// Will saving as `.xlsm` keep the macros?
@@ -1071,7 +1121,7 @@ impl Workbook {
     pub fn circular_cells(&self) -> Vec<(String, u32, u32)> {
         let circ = Value::Error(ErrorKind::Circular);
         let mut found = HashSet::default();
-        for (&k, v) in &self.values {
+        for (k, v) in self.values.iter() {
             if *v == circ && !found.contains(&k) && self.graph.dependents(&[k]).contains(&k) {
                 found.insert(k);
             }
@@ -1181,7 +1231,7 @@ impl Workbook {
         let dir = dir.map(Path::to_path_buf);
         if dir != self.base_dir {
             self.base_dir = dir;
-            self.file_cache.borrow_mut().clear();
+            self.file_cache.lock().clear();
             self.recalculate_volatile();
         }
     }
@@ -1287,7 +1337,7 @@ impl Workbook {
     }
 
     /// The values in a block of cells (spills included).
-    fn block(&self, sheet: SheetId, b: Bounds) -> Result<Rc<Array>, String> {
+    fn block(&self, sheet: SheetId, b: Bounds) -> Result<Arc<Array>, String> {
         let (rows, cols) = (b.height() as usize, b.width() as usize);
         if rows.saturating_mul(cols) > MAX_ARRAY_CELLS {
             return Err("range is too large".into());
@@ -1298,15 +1348,15 @@ impl Workbook {
                 data.push(self.value_at(CellKey::new(sheet, c, r)));
             }
         }
-        Array::new(rows, cols, data).map(Rc::new).map_err(|e| e.description().to_string())
+        Array::new(rows, cols, data).map(Arc::new).map_err(|e| e.description().to_string())
     }
 
     /// Read a file for SQL(): its first sheet's used area.
-    fn file_table(&self, name: &str) -> Result<Rc<Array>, String> {
+    fn file_table(&self, name: &str) -> Result<Arc<Array>, String> {
         let raw = Path::new(name);
         let path = if raw.is_absolute() { raw.to_path_buf() } else { self.base_dir.clone().unwrap_or_default().join(raw) };
         let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        if let Some((when, arr)) = self.file_cache.borrow().get(&path)
+        if let Some((when, arr)) = self.file_cache.lock().get(&path)
             && *when == modified
         {
             return Ok(arr.clone());
@@ -1320,7 +1370,7 @@ impl Workbook {
         let id = wb.sheet_id(&first).ok_or("the file has no sheets")?;
         let (c1, r1) = wb.used_extent(&first).ok_or_else(|| format!("'{}' is empty", name))?;
         let arr = wb.block(id, Bounds { c0: 0, r0: 0, c1, r1 })?;
-        self.file_cache.borrow_mut().insert(path, (modified, arr.clone()));
+        self.file_cache.lock().insert(path, (modified, arr.clone()));
         Ok(arr)
     }
 
@@ -1565,7 +1615,13 @@ impl Workbook {
                 }
                 self.values.insert(key, Value::Error(ErrorKind::Circular));
             }
-            for key in plan.order {
+            let mut start = 0;
+            for &end in &plan.waves {
+                self.evaluate_wave(&plan.order[start..end], &mut moved);
+                start = end;
+            }
+            // Cells downstream of a cycle, in order.
+            for &key in &plan.order[start..] {
                 let outcome = self.evaluate_cell(key);
                 for b in self.apply_outcome(key, outcome) {
                     moved.push((key.sheet, b));
@@ -1583,6 +1639,52 @@ impl Workbook {
             dirty.extend(seeds);
         }
         self.last_recalc_count = count;
+    }
+
+    /// Evaluate cells that do not read each other, and store the results in
+    /// order. Big waves are evaluated on every core. A wave holding a
+    /// volatile formula (INDIRECT, OFFSET…, which may read cells the graph
+    /// does not know about) goes one cell at a time, as it always did.
+    fn evaluate_wave(&mut self, wave: &[CellKey], moved: &mut Vec<(SheetId, Bounds)>) {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let parallel = threads > 1 && wave.len() >= PARALLEL_WAVE && !wave.iter().any(|k| self.volatile.contains(k));
+        if !parallel {
+            for &key in wave {
+                let outcome = self.evaluate_cell(key);
+                for b in self.apply_outcome(key, outcome) {
+                    moved.push((key.sheet, b));
+                }
+            }
+            return;
+        }
+        for chunk in wave.chunks(PARALLEL_CHUNK) {
+            let this: &Workbook = self;
+            let per_thread = chunk.len().div_ceil(threads);
+            let outcomes: Vec<Vec<Outcome>> = std::thread::scope(|scope| {
+                let jobs: Vec<_> = chunk
+                    .chunks(per_thread)
+                    .map(|part| {
+                        // Deeply nested formulas recurse: the main thread's stack size.
+                        std::thread::Builder::new()
+                            .stack_size(8 << 20)
+                            .spawn_scoped(scope, move || part.iter().map(|&k| this.evaluate_cell(k)).collect::<Vec<_>>())
+                    })
+                    .collect();
+                jobs.into_iter()
+                    .zip(chunk.chunks(per_thread))
+                    .map(|(job, part)| match job {
+                        Ok(j) => j.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                        // No thread to be had: evaluate that part here.
+                        Err(_) => part.iter().map(|&k| this.evaluate_cell(k)).collect(),
+                    })
+                    .collect()
+            });
+            for (&key, outcome) in chunk.iter().zip(outcomes.into_iter().flatten()) {
+                for b in self.apply_outcome(key, outcome) {
+                    moved.push((key.sheet, b));
+                }
+            }
+        }
     }
 
     fn evaluate_cell(&self, key: CellKey) -> Outcome {
@@ -1649,6 +1751,12 @@ pub fn validate_sheet_name(name: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
+// Formulas are evaluated on several threads at once (see `evaluate_wave`).
+const _: () = {
+    fn shareable<T: Send + Sync>() {}
+    let _ = shareable::<Workbook>;
+};
+
 /// Gives the evaluator read access to the workbook for one formula cell.
 struct Context<'a> {
     wb: &'a Workbook,
@@ -1703,8 +1811,40 @@ impl EvalContext for Context<'_> {
             }
             return Ok(());
         };
-        let mut cells = self.wb.filled_in(id, bounds);
         let pending = self.pending.as_ref().filter(|(k, _)| k.sheet == id && bounds.contains(k.col, k.row));
+        // One column with no spill in it (the usual SUM(C2:C99999)): walk the
+        // column's cells in order, contents in hand, instead of listing
+        // positions and looking each one up.
+        if bounds.c0 == bounds.c1 && pending.is_none() && !self.wb.spills.iter().any(|(k, sp)| {
+                let b = sp.bounds;
+                k.sheet == id && b.c0 <= bounds.c1 && bounds.c0 <= b.c1 && b.r0 <= bounds.r1 && bounds.r0 <= b.r1
+            }) {
+            let mut scratch = Value::Empty;
+            self.wb.sheets[&id].each_in_column(bounds.c0, bounds.r0, bounds.r1, &mut |row, input| {
+                let col = bounds.c0;
+                match input {
+                    CellInput::Formula(_) => match self.wb.values.get(&CellKey::new(id, col, row)) {
+                        Some(v) => v.is_empty() || visit(col, row, v),
+                        None => true,
+                    },
+                    CellInput::Text(t) => {
+                        if let Value::Text(buf) = &mut scratch {
+                            buf.clear();
+                            buf.push_str(t);
+                        } else {
+                            scratch = Value::Text(t.clone());
+                        }
+                        visit(col, row, &scratch)
+                    }
+                    other => {
+                        let v = other.constant_value().unwrap_or_default();
+                        v.is_empty() || visit(col, row, &v)
+                    }
+                }
+            });
+            return Ok(());
+        }
+        let mut cells = self.wb.filled_in(id, bounds);
         if let Some((k, _)) = pending
             && let Err(at) = cells.binary_search_by_key(&(k.row, k.col), |&(c, r)| (r, c))
         {
@@ -1790,7 +1930,7 @@ impl EvalContext for Context<'_> {
         Some(expr)
     }
 
-    fn data_source(&self, name: &str) -> Result<Rc<Array>, String> {
+    fn data_source(&self, name: &str) -> Result<Arc<Array>, String> {
         let wb = self.wb;
         let trimmed = name.trim();
         if let Some(t) = wb.tables.iter().find(|t| t.name.eq_ignore_ascii_case(trimmed)) {
@@ -1849,6 +1989,39 @@ mod tests {
 
     fn get(wb: &Workbook, a1: &str) -> Value {
         wb.value_a1("Sheet1", a1)
+    }
+
+    #[test]
+    fn big_waves_evaluated_in_parallel_match_the_formulas() {
+        let n = 3 * PARALLEL_WAVE as u32;
+        let mut wb = Workbook::new();
+        let mut cells = Vec::new();
+        for r in 0..n {
+            let row = r + 1;
+            cells.push((0, r, CellInput::Number(f64::from(r))));
+            cells.push((1, r, CellInput::parse(&format!("=A{row}*2"))));
+            cells.push((2, r, CellInput::parse(&format!("=B{row}+A{row}"))));
+            // Reads a cell of the spill below, which is filled in the same wave.
+            if r < 5000 {
+                cells.push((4, r, CellInput::parse(&format!("=D{row}*3"))));
+            }
+        }
+        cells.push((3, 0, CellInput::parse("=SEQUENCE(5000)")));
+        cells.push((5, 0, CellInput::parse(&format!("=SUM(C1:C{n})"))));
+        wb.set_cells("Sheet1", cells).unwrap();
+        for r in [0, 1, 777, n - 1] {
+            assert_eq!(wb.value("Sheet1", 2, r), Value::Number(f64::from(r) * 3.0));
+        }
+        for r in [0, 1, 2500, 4999] {
+            assert_eq!(wb.value("Sheet1", 4, r), Value::Number(f64::from(r + 1) * 3.0), "row {r}");
+        }
+        let total: f64 = (0..n).map(|r| f64::from(r) * 3.0).sum();
+        assert_eq!(wb.value("Sheet1", 5, 0), Value::Number(total));
+        // An edit with many dependents (a single column rewritten in bulk).
+        let edits: Vec<_> = (0..n).map(|r| (0, r, CellInput::Number(1.0))).collect();
+        wb.set_cells("Sheet1", edits).unwrap();
+        assert_eq!(wb.value("Sheet1", 2, n / 2), Value::Number(3.0));
+        assert_eq!(wb.value("Sheet1", 5, 0), Value::Number(f64::from(n) * 3.0));
     }
 
     #[test]

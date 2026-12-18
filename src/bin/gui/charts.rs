@@ -500,7 +500,7 @@ impl ChartDialog {
                 let result = self.spec(state).and_then(|spec| match self.editing {
                     Some(i) => {
                         let mut pic = state.layout_here().pictures.get(i).cloned().ok_or("That chart is gone")?;
-                        pic.chart = Some(std::rc::Rc::new(spec));
+                        pic.chart = Some(std::sync::Arc::new(spec));
                         state.update_picture(i, pic)
                     }
                     None => {

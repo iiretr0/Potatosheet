@@ -1,9 +1,9 @@
 //! Parts of a file that PotatoSheet does not edit but carries through a
 //! save unchanged: charts, shapes, text boxes, macros (VBA), document
-//! properties and custom XML. Their bytes are shared (`Rc`), so the copies
+//! properties and custom XML. Their bytes are shared (`Arc`), so the copies
 //! of the workbook made for undo cost next to nothing.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Where a relationship points.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +29,7 @@ pub struct KeptPart {
     /// again when free, so files look the same after a save.
     pub path: String,
     pub content_type: String,
-    pub data: Rc<[u8]>,
+    pub data: Arc<[u8]>,
     pub rels: Vec<KeptRel>,
 }
 

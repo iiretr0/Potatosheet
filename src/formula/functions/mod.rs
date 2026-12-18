@@ -12,7 +12,7 @@
 //! names it does not know) and a `NAMES` list.
 
 use std::ops::Range;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::formula::ast::Expr;
 use crate::formula::eval::{number_result, to_bool, to_number, to_text, Area, Env, Ev, Lambda, Val};
@@ -184,7 +184,7 @@ impl Args<'_> {
     }
 
     /// The argument as an array. A single error value is returned as `Err`.
-    pub fn array(&self, i: usize) -> R<Rc<Array>> {
+    pub fn array(&self, i: usize) -> R<Arc<Array>> {
         let v = self.val(i);
         if let Some(e) = v.as_error() {
             return Err(e);
@@ -201,7 +201,7 @@ impl Args<'_> {
         }
     }
 
-    pub fn lambda(&self, i: usize) -> R<Rc<Lambda>> {
+    pub fn lambda(&self, i: usize) -> R<Arc<Lambda>> {
         match self.val(i) {
             Val::L(f) => Ok(f),
             Val::S(Value::Error(e)) => Err(e),

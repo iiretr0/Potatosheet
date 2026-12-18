@@ -4,7 +4,7 @@
 //! files (SQL).
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::formula::eval::{to_text, Val};
 use crate::formula::functions::{arr, done_val, lift, num, Args, R};
@@ -64,14 +64,14 @@ pub(super) fn call(name: &str, a: &Args) -> Option<Val> {
 
 thread_local! {
     /// Recently compiled patterns: formulas copied down a column reuse them.
-    static CACHE: RefCell<Vec<(String, bool, Rc<Regex>)>> = const { RefCell::new(Vec::new()) };
+    static CACHE: RefCell<Vec<(String, bool, Arc<Regex>)>> = const { RefCell::new(Vec::new()) };
 }
 
-fn compiled(pattern: &str, ignore_case: bool) -> R<Rc<Regex>> {
+fn compiled(pattern: &str, ignore_case: bool) -> R<Arc<Regex>> {
     if let Some(re) = CACHE.with(|c| c.borrow().iter().find(|(p, ci, _)| p == pattern && *ci == ignore_case).map(|e| e.2.clone())) {
         return Ok(re);
     }
-    let re = Rc::new(Regex::new(pattern, ignore_case).map_err(|_| ErrorKind::Value)?);
+    let re = Arc::new(Regex::new(pattern, ignore_case).map_err(|_| ErrorKind::Value)?);
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() >= 32 {
@@ -282,9 +282,9 @@ fn fuzzymatch(a: &Args) -> R<Val> {
 fn sql_fn(a: &Args) -> R<Val> {
     a.arity(1, 255)?;
     let text = a.text(0)?;
-    let extra: Vec<Rc<Array>> = (1..a.len()).map(|i| a.array(i)).collect::<R<_>>()?;
+    let extra: Vec<Arc<Array>> = (1..a.len()).map(|i| a.array(i)).collect::<R<_>>()?;
     let ctx = a.ev.ctx;
-    let tables = |name: &str| -> Result<Rc<Array>, String> {
+    let tables = |name: &str| -> Result<Arc<Array>, String> {
         let lower = name.to_ascii_lowercase();
         if let Some(i) = lower.strip_prefix("arg").and_then(|n| n.parse::<usize>().ok())
             && i >= 1

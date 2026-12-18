@@ -9,7 +9,7 @@
 //! and written.
 
 use std::collections::{BTreeMap, HashMap};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::formula::ast::Bounds;
 use crate::model::address::{MAX_COL, MAX_ROW};
@@ -203,13 +203,13 @@ impl CellFormat {
 /// Every distinct format in a workbook, stored once. Id 0 is the default.
 #[derive(Debug, Clone)]
 pub struct StyleTable {
-    list: Vec<Rc<CellFormat>>,
-    index: HashMap<Rc<CellFormat>, u32>,
+    list: Vec<Arc<CellFormat>>,
+    index: HashMap<Arc<CellFormat>, u32>,
 }
 
 impl Default for StyleTable {
     fn default() -> Self {
-        let normal = Rc::new(CellFormat::default());
+        let normal = Arc::new(CellFormat::default());
         let mut index = HashMap::new();
         index.insert(normal.clone(), 0);
         StyleTable { list: vec![normal], index }
@@ -223,7 +223,7 @@ impl StyleTable {
             return id;
         }
         let id = self.list.len() as u32;
-        let rc = Rc::new(format);
+        let rc = Arc::new(format);
         self.list.push(rc.clone());
         self.index.insert(rc, id);
         id
@@ -468,7 +468,7 @@ pub struct Picture {
     pub description: String,
     pub kind: ImageKind,
     /// The image file's bytes, shared between undo steps and copies.
-    pub data: Rc<[u8]>,
+    pub data: Arc<[u8]>,
     /// Top-left cell (col, row).
     pub anchor: (u32, u32),
     /// Offset from that cell's top-left corner, in pixels at 100%.
@@ -476,7 +476,7 @@ pub struct Picture {
     /// Size in pixels at 100%.
     pub size: (f32, f32),
     /// Set when this is a chart rather than an image (`data` is then empty).
-    pub chart: Option<Rc<crate::model::chart::ChartSpec>>,
+    pub chart: Option<Arc<crate::model::chart::ChartSpec>>,
 }
 
 impl Picture {
@@ -486,11 +486,11 @@ impl Picture {
             name: name.to_string(),
             description: String::new(),
             kind: ImageKind::Png,
-            data: Rc::from(Vec::new()),
+            data: Arc::from(Vec::new()),
             anchor,
             offset: (0.0, 0.0),
             size: (480.0, 288.0),
-            chart: Some(Rc::new(spec)),
+            chart: Some(Arc::new(spec)),
         }
     }
 
@@ -536,7 +536,7 @@ pub struct SheetLayout {
     pub freeze: Option<(u32, u32)>,
     pub pictures: Vec<Picture>,
     /// Charts, shapes and text boxes from the file, kept unchanged.
-    pub objects: Option<std::rc::Rc<crate::model::kept::KeptObjects>>,
+    pub objects: Option<std::sync::Arc<crate::model::kept::KeptObjects>>,
     /// The sheet's code name, which macros refer to (`Sheet1`).
     pub code_name: Option<String>,
 }

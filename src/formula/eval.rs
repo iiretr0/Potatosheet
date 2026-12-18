@@ -13,7 +13,7 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::fmt;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::formula::ast::{BinOp, Bounds, CellRef, Expr, UnaryOp};
 use crate::formula::functions;
@@ -126,7 +126,7 @@ pub trait EvalContext {
 
     /// A table of data for SQL: a table, defined name, sheet, range
     /// (`Sheet1!A1:C9`) or file. The first row holds the column names.
-    fn data_source(&self, name: &str) -> Result<Rc<Array>, String> {
+    fn data_source(&self, name: &str) -> Result<Arc<Array>, String> {
         Err(format!("Unknown table '{}'", name))
     }
 }
@@ -182,7 +182,7 @@ impl fmt::Debug for Lambda {
 }
 
 /// LET and LAMBDA variables: a chain from the innermost outwards.
-pub type Env = Option<Rc<Binding>>;
+pub type Env = Option<Arc<Binding>>;
 
 #[derive(Debug)]
 pub struct Binding {
@@ -195,7 +195,7 @@ pub struct Binding {
 }
 
 pub fn bind(env: &Env, name: &str, value: Val, omitted: bool) -> Env {
-    Some(Rc::new(Binding { name: name.to_ascii_uppercase(), value, omitted, parent: env.clone() }))
+    Some(Arc::new(Binding { name: name.to_ascii_uppercase(), value, omitted, parent: env.clone() }))
 }
 
 pub fn lookup<'e>(env: &'e Env, name: &str) -> Option<&'e Binding> {
@@ -213,9 +213,9 @@ pub fn lookup<'e>(env: &'e Env, name: &str) -> Option<&'e Binding> {
 #[derive(Debug, Clone)]
 pub enum Val {
     S(Value),
-    A(Rc<Array>),
+    A(Arc<Array>),
     R(Area),
-    L(Rc<Lambda>),
+    L(Arc<Lambda>),
 }
 
 impl Val {
@@ -228,14 +228,14 @@ impl Val {
     }
 
     pub fn array(a: Array) -> Val {
-        Val::A(Rc::new(a))
+        Val::A(Arc::new(a))
     }
 
     /// An array result, or its error.
     pub fn from_array(a: Result<Array, ErrorKind>) -> Val {
         match a {
             Ok(a) if a.rows() == 1 && a.cols() == 1 => Val::S(a.get(0, 0).clone()),
-            Ok(a) => Val::A(Rc::new(a)),
+            Ok(a) => Val::A(Arc::new(a)),
             Err(e) => Val::err(e),
         }
     }
@@ -259,7 +259,7 @@ impl From<Value> for Val {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Value(Value),
-    Array(Rc<Array>),
+    Array(Arc<Array>),
 }
 
 /// LAMBDA calls may nest this deep (recursive LAMBDAs in names).
@@ -474,9 +474,9 @@ impl<'a> Ev<'a> {
                 Ok(a) if a.len() == 1 => Outcome::Value(blank_is_zero(a.get(0, 0).clone())),
                 Ok(a) => {
                     let (rows, cols) = (a.rows(), a.cols());
-                    let data = Rc::unwrap_or_clone(a).into_values().into_iter().map(blank_is_zero).collect();
+                    let data = Arc::unwrap_or_clone(a).into_values().into_iter().map(blank_is_zero).collect();
                     match Array::new(rows, cols, data) {
-                        Ok(arr) => Outcome::Array(Rc::new(arr)),
+                        Ok(arr) => Outcome::Array(Arc::new(arr)),
                         Err(e) => Outcome::Value(Value::Error(e)),
                     }
                 }
@@ -500,27 +500,27 @@ impl<'a> Ev<'a> {
     }
 
     /// Read an area into an array.
-    pub fn materialize(&self, a: &Area) -> Result<Rc<Array>, ErrorKind> {
+    pub fn materialize(&self, a: &Area) -> Result<Arc<Array>, ErrorKind> {
         let b = self.clip(a)?;
         let (rows, cols) = (b.height() as usize, b.width() as usize);
         if rows.saturating_mul(cols) > crate::formula::value::MAX_ARRAY_CELLS {
             return Err(ErrorKind::Num);
         }
         if rows * cols == 1 {
-            return Ok(Rc::new(Array::scalar(self.ctx.cell(a.sheet.as_deref(), b.c0, b.r0))));
+            return Ok(Arc::new(Array::scalar(self.ctx.cell(a.sheet.as_deref(), b.c0, b.r0))));
         }
         let mut data = vec![Value::Empty; rows * cols];
         self.ctx.for_each_cell(a.sheet.as_deref(), b, &mut |c, r, v| {
             data[(r - b.r0) as usize * cols + (c - b.c0) as usize] = v.clone();
             true
         })?;
-        Ok(Rc::new(Array::new(rows, cols, data)?))
+        Ok(Arc::new(Array::new(rows, cols, data)?))
     }
 
     /// Any value as an array (a single value is 1×1).
-    pub fn array(&self, v: &Val) -> Result<Rc<Array>, ErrorKind> {
+    pub fn array(&self, v: &Val) -> Result<Arc<Array>, ErrorKind> {
         match v {
-            Val::S(x) => Ok(Rc::new(Array::scalar(x.clone()))),
+            Val::S(x) => Ok(Arc::new(Array::scalar(x.clone()))),
             Val::A(a) => Ok(a.clone()),
             Val::R(area) => self.materialize(area),
             Val::L(_) => Err(ErrorKind::Calc),

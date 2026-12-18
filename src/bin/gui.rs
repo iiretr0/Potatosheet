@@ -543,7 +543,7 @@ struct PotatoApp {
     /// the workbook generation it was read at.
     chart_cache: HashMap<usize, (u64, std::rc::Rc<Vec<potatosheet::model::chart::SeriesData>>)>,
     /// Decoded pictures, by the address of their bytes (kept alive here).
-    textures: HashMap<usize, (std::rc::Rc<[u8]>, Option<TextureHandle>)>,
+    textures: HashMap<usize, (std::sync::Arc<[u8]>, Option<TextureHandle>)>,
     /// A column or row being resized, as it would be.
     size_preview: Option<grid::Resize>,
     /// Format Painter: the style to paint onto the next selection.

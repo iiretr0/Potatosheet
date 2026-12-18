@@ -23,7 +23,7 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::formula::value::{coerce_text_to_number, format_general, round_half_away, Array, Value, MAX_ARRAY_CELLS};
 
@@ -155,14 +155,14 @@ enum Ex {
     Bin(Op, Box<Ex>, Box<Ex>),
     Like { e: Box<Ex>, pat: Box<Ex>, neg: bool },
     In { e: Box<Ex>, list: Vec<Ex>, neg: bool },
-    InSub { e: Box<Ex>, q: Rc<Query>, neg: bool },
+    InSub { e: Box<Ex>, q: Arc<Query>, neg: bool },
     Between { e: Box<Ex>, lo: Box<Ex>, hi: Box<Ex>, neg: bool },
     IsNull { e: Box<Ex>, neg: bool },
     Case { operand: Option<Box<Ex>>, whens: Vec<(Ex, Ex)>, other: Option<Box<Ex>> },
     Cast(Box<Ex>, String),
     Func { name: String, args: Vec<Ex>, distinct: bool, star: bool },
-    Sub(Rc<Query>),
-    Exists(Rc<Query>),
+    Sub(Arc<Query>),
+    Exists(Arc<Query>),
 }
 
 #[derive(Debug, Clone)]
@@ -174,7 +174,7 @@ enum Item {
 #[derive(Debug, Clone)]
 enum TableRef {
     Named { name: String, alias: String },
-    Sub { q: Rc<Query>, alias: String },
+    Sub { q: Arc<Query>, alias: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -430,7 +430,7 @@ impl Parser<'_> {
             self.expect_sym(")")?;
             self.kw("AS");
             let alias = self.ident().unwrap_or_else(|_| "subquery".into());
-            return Ok(TableRef::Sub { q: Rc::new(q), alias });
+            return Ok(TableRef::Sub { q: Arc::new(q), alias });
         }
         let name = match self.next() {
             Tok::Str(s) | Tok::Ident(s, true) => s,
@@ -512,7 +512,7 @@ impl Parser<'_> {
             if self.is_kw("SELECT") {
                 let q = self.query()?;
                 self.expect_sym(")")?;
-                return Ok(Ex::InSub { e: Box::new(l), q: Rc::new(q), neg });
+                return Ok(Ex::InSub { e: Box::new(l), q: Arc::new(q), neg });
             }
             let mut list = Vec::new();
             if !self.sym(")") {
@@ -588,7 +588,7 @@ impl Parser<'_> {
                 if self.is_kw("SELECT") {
                     let q = self.query()?;
                     self.expect_sym(")")?;
-                    return Ok(Ex::Sub(Rc::new(q)));
+                    return Ok(Ex::Sub(Arc::new(q)));
                 }
                 let e = self.expr()?;
                 self.expect_sym(")")?;
@@ -601,7 +601,7 @@ impl Parser<'_> {
                 self.expect_sym("(")?;
                 let q = self.query()?;
                 self.expect_sym(")")?;
-                Ok(Ex::Exists(Rc::new(q)))
+                Ok(Ex::Exists(Arc::new(q)))
             }
             Tok::Ident(s, false) if s.eq_ignore_ascii_case("NOT") && self.is_kw("EXISTS") => {
                 let e = self.primary()?;
@@ -816,12 +816,12 @@ struct Relation {
 }
 
 /// Where a SQL query finds its tables.
-pub type Tables<'a> = dyn Fn(&str) -> Result<Rc<Array>, String> + 'a;
+pub type Tables<'a> = dyn Fn(&str) -> Result<Arc<Array>, String> + 'a;
 
 struct Engine<'a> {
     tables: &'a Tables<'a>,
-    subqueries: RefCell<HashMap<*const Query, Rc<Relation>>>,
-    loaded: RefCell<HashMap<String, Rc<Array>>>,
+    subqueries: RefCell<HashMap<*const Query, Arc<Relation>>>,
+    loaded: RefCell<HashMap<String, Arc<Array>>>,
 }
 
 /// One row being evaluated, and its group when aggregating.
@@ -918,12 +918,12 @@ impl Engine<'_> {
         }
     }
 
-    fn sub(&self, q: &Rc<Query>) -> SResult<Rc<Relation>> {
-        let key = Rc::as_ptr(q);
+    fn sub(&self, q: &Arc<Query>) -> SResult<Arc<Relation>> {
+        let key = Arc::as_ptr(q);
         if let Some(r) = self.subqueries.borrow().get(&key) {
             return Ok(r.clone());
         }
-        let r = Rc::new(self.run(q)?);
+        let r = Arc::new(self.run(q)?);
         self.subqueries.borrow_mut().insert(key, r.clone());
         Ok(r)
     }
@@ -1541,11 +1541,11 @@ mod tests {
         Value::Text(s.to_string())
     }
 
-    fn table(rows: Vec<Vec<Value>>) -> Rc<Array> {
-        Rc::new(Array::from_rows(rows, Value::Empty).expect("table"))
+    fn table(rows: Vec<Vec<Value>>) -> Arc<Array> {
+        Arc::new(Array::from_rows(rows, Value::Empty).expect("table"))
     }
 
-    fn db(name: &str) -> Result<Rc<Array>, String> {
+    fn db(name: &str) -> Result<Arc<Array>, String> {
         match name.to_lowercase().as_str() {
             "orders" => Ok(table(vec![
                 vec![t("id"), t("customer"), t("amount")],

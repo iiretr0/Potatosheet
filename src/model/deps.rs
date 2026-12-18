@@ -11,7 +11,6 @@
 //! Planning never recurses, so a 100,000-row running total cannot overflow
 //! the stack.
 
-use std::collections::VecDeque;
 
 use crate::model::fasthash::{FastMap as HashMap, FastSet as HashSet, WordMap};
 
@@ -44,11 +43,11 @@ pub const WIDE_COLUMNS: u32 = 64;
 
 /// A cell as one word: sheet, column (14 bits) and row (20 bits). The two
 /// big maps below are keyed by it, which halves what each entry costs.
-fn pack(k: CellKey) -> u64 {
+pub(crate) fn pack(k: CellKey) -> u64 {
     (u64::from(k.sheet & 0x3FFF_FFFF) << 34) | (u64::from(k.col & 0x3FFF) << 20) | u64::from(k.row & 0xF_FFFF)
 }
 
-fn unpack(w: u64) -> CellKey {
+pub(crate) fn unpack(w: u64) -> CellKey {
     CellKey { sheet: (w >> 34) as SheetId, col: ((w >> 20) & 0x3FFF) as u32, row: (w & 0xF_FFFF) as u32 }
 }
 
@@ -71,8 +70,54 @@ pub struct DepGraph {
     /// Exactly sized: a growing `Vec` would keep room for four.
     precedents: WordMap<Box<[Target]>>,
     cell_readers: WordMap<Readers>,
-    column_readers: HashMap<(SheetId, u32), Vec<(Bounds, CellKey)>>,
-    wide_readers: Vec<(SheetId, Bounds, CellKey)>,
+    column_readers: HashMap<(SheetId, u32), Lazy<(Bounds, CellKey)>>,
+    wide_readers: Lazy<(SheetId, Bounds, CellKey)>,
+}
+
+/// A list of readers that removing a formula does not rewrite at once: the
+/// removal is only counted, entries are checked against what their formula
+/// reads now while it has removals, and the list is swept once half of it
+/// may be gone. Removing a formula then costs O(1) amortized instead of a
+/// pass over every other formula reading the same cell or column (which made
+/// clearing a column of running totals quadratic).
+#[derive(Debug, Clone)]
+struct Lazy<T> {
+    items: Vec<T>,
+    stale: usize,
+}
+
+impl<T> Default for Lazy<T> {
+    fn default() -> Self {
+        Lazy { items: Vec::new(), stale: 0 }
+    }
+}
+
+impl<T: Copy + Eq + std::hash::Hash> Lazy<T> {
+    /// Count one removed entry; sweep when they may be half the list.
+    /// `live` says whether an entry's formula still reads what it says.
+    fn removed(&mut self, live: impl Fn(&T) -> bool) {
+        self.stale += 1;
+        if self.stale * 2 >= self.items.len() {
+            let mut seen: HashSet<T> = HashSet::default();
+            self.items.retain(|t| live(t) && seen.insert(*t));
+            self.items.shrink_to_fit();
+            self.stale = 0;
+        }
+    }
+
+    /// The entries, with removed ones skipped (repeats possible).
+    fn each(&self, live: impl Fn(&T) -> bool, mut f: impl FnMut(&T)) {
+        if self.stale == 0 {
+            self.items.iter().for_each(f);
+        } else {
+            self.items.iter().filter(|t| live(t)).for_each(&mut f);
+        }
+    }
+}
+
+/// Does `cell`'s formula read `t` now?
+fn still_reads(precedents: &WordMap<Box<[Target]>>, cell: CellKey, t: Target) -> bool {
+    precedents.get(&pack(cell)).is_some_and(|ts| ts.contains(&t))
 }
 
 /// The formulas that read one cell. Most cells are read by one formula,
@@ -82,40 +127,14 @@ enum Readers {
     One(CellKey),
     /// Boxed so that the common case above keeps the entry small (16
     /// bytes instead of 32, for millions of entries).
-    #[allow(clippy::box_collection)]
-    Many(Box<Vec<CellKey>>),
+    Many(Box<Lazy<CellKey>>),
 }
 
 impl Readers {
     fn push(&mut self, k: CellKey) {
         match self {
-            Readers::One(a) => *self = Readers::Many(Box::new(vec![*a, k])),
-            Readers::Many(v) => v.push(k),
-        }
-    }
-
-    fn as_slice(&self) -> &[CellKey] {
-        match self {
-            Readers::One(a) => std::slice::from_ref(a),
-            Readers::Many(v) => v.as_slice(),
-        }
-    }
-
-    /// Drop `k`; `false` when nothing is left.
-    fn remove(&mut self, k: CellKey) -> bool {
-        match self {
-            Readers::One(a) => *a != k,
-            Readers::Many(v) => {
-                v.retain(|&d| d != k);
-                match v.as_slice() {
-                    [] => false,
-                    [one] => {
-                        *self = Readers::One(*one);
-                        true
-                    }
-                    _ => true,
-                }
-            }
+            Readers::One(a) => *self = Readers::Many(Box::new(Lazy { items: vec![*a, k], stale: 0 })),
+            Readers::Many(v) => v.items.push(k),
         }
     }
 }
@@ -127,6 +146,10 @@ pub struct Plan {
     pub order: Vec<CellKey>,
     /// Cells that are part of a circular reference.
     pub cyclic: Vec<CellKey>,
+    /// Where each wave of `order` ends. No cell in a wave reads another cell
+    /// of the same wave, so a wave can be evaluated in any order (or at once).
+    /// Cells after the last wave (downstream of a cycle) go one by one.
+    pub waves: Vec<usize>,
 }
 
 impl DepGraph {
@@ -149,10 +172,10 @@ impl DepGraph {
                         e.insert(Readers::One(cell));
                     }
                 },
-                Target::Area(sheet, b) if b.width() > WIDE_COLUMNS => self.wide_readers.push((sheet, b, cell)),
+                Target::Area(sheet, b) if b.width() > WIDE_COLUMNS => self.wide_readers.items.push((sheet, b, cell)),
                 Target::Area(sheet, b) => {
                     for c in b.c0..=b.c1 {
-                        self.column_readers.entry((sheet, c)).or_default().push((b, cell));
+                        self.column_readers.entry((sheet, c)).or_default().items.push((b, cell));
                     }
                 }
             }
@@ -167,21 +190,38 @@ impl DepGraph {
         let Some(old) = self.precedents.remove(&pack(cell)) else {
             return;
         };
+        let precedents = &self.precedents;
         for &t in old.iter() {
             match t {
                 Target::Cell(k) => {
-                    if let Some(readers) = self.cell_readers.get_mut(&pack(k))
-                        && !readers.remove(cell)
-                    {
-                        self.cell_readers.remove(&pack(k));
+                    let w = pack(k);
+                    let Some(readers) = self.cell_readers.get_mut(&w) else { continue };
+                    let (keep, single) = match readers {
+                        Readers::One(a) => (*a != cell, None),
+                        Readers::Many(list) => {
+                            list.removed(|&d| still_reads(precedents, d, t));
+                            match list.items.as_slice() {
+                                [] => (false, None),
+                                &[one] if list.stale == 0 => (true, Some(one)),
+                                _ => (true, None),
+                            }
+                        }
+                    };
+                    if let Some(one) = single {
+                        *readers = Readers::One(one);
+                    }
+                    if !keep {
+                        self.cell_readers.remove(&w);
                     }
                 }
-                Target::Area(_, b) if b.width() > WIDE_COLUMNS => self.wide_readers.retain(|&(_, _, d)| d != cell),
+                Target::Area(_, b) if b.width() > WIDE_COLUMNS => {
+                    self.wide_readers.removed(|&(s, b, d)| still_reads(precedents, d, Target::Area(s, b)));
+                }
                 Target::Area(sheet, b) => {
                     for c in b.c0..=b.c1 {
                         if let Some(list) = self.column_readers.get_mut(&(sheet, c)) {
-                            list.retain(|&(_, d)| d != cell);
-                            if list.is_empty() {
+                            list.removed(|&(b, d)| still_reads(precedents, d, Target::Area(sheet, b)));
+                            if list.items.is_empty() {
                                 self.column_readers.remove(&(sheet, c));
                             }
                         }
@@ -191,23 +231,36 @@ impl DepGraph {
         }
     }
 
+    /// The formulas reading `cell` itself (not through a range).
+    fn each_cell_reader(&self, cell: CellKey, f: &mut dyn FnMut(CellKey)) {
+        match self.cell_readers.get(&pack(cell)) {
+            None => {}
+            Some(Readers::One(d)) => f(*d),
+            Some(Readers::Many(list)) => list.each(|&d| still_reads(&self.precedents, d, Target::Cell(cell)), |&d| f(d)),
+        }
+    }
+
     /// Formulas that read `cell` directly (may contain repeats).
     pub fn for_each_reader(&self, cell: CellKey, f: &mut dyn FnMut(CellKey)) {
-        if let Some(readers) = self.cell_readers.get(&pack(cell)) {
-            readers.as_slice().iter().copied().for_each(&mut *f);
-        }
+        self.each_cell_reader(cell, f);
         if let Some(list) = self.column_readers.get(&(cell.sheet, cell.col)) {
-            for &(b, d) in list {
-                if b.contains(cell.col, cell.row) {
+            list.each(
+                |&(b, d)| still_reads(&self.precedents, d, Target::Area(cell.sheet, b)),
+                |&(b, d)| {
+                    if b.contains(cell.col, cell.row) {
+                        f(d);
+                    }
+                },
+            );
+        }
+        self.wide_readers.each(
+            |&(s, b, d)| still_reads(&self.precedents, d, Target::Area(s, b)),
+            |&(sheet, b, d)| {
+                if sheet == cell.sheet && b.contains(cell.col, cell.row) {
                     f(d);
                 }
-            }
-        }
-        for &(sheet, b, d) in &self.wide_readers {
-            if sheet == cell.sheet && b.contains(cell.col, cell.row) {
-                f(d);
-            }
-        }
+            },
+        );
     }
 
     /// Formulas that read any cell inside `area` of `sheet` directly
@@ -218,45 +271,101 @@ impl DepGraph {
         if area.area() <= self.cell_readers.len() as u64 {
             for r in area.r0..=area.r1 {
                 for c in area.c0..=area.c1 {
-                    if let Some(list) = self.cell_readers.get(&pack(CellKey::new(sheet, c, r))) {
-                        out.extend(list.as_slice().iter().copied());
-                    }
+                    self.each_cell_reader(CellKey::new(sheet, c, r), &mut |d| {
+                        out.insert(d);
+                    });
                 }
             }
         } else {
-            for (&w, list) in &self.cell_readers {
+            for &w in self.cell_readers.keys() {
                 let k = unpack(w);
                 if k.sheet == sheet && area.contains(k.col, k.row) {
-                    out.extend(list.as_slice().iter().copied());
+                    self.each_cell_reader(k, &mut |d| {
+                        out.insert(d);
+                    });
                 }
             }
         }
+        let mut column = |list: &Lazy<(Bounds, CellKey)>| {
+            list.each(
+                |&(b, d)| still_reads(&self.precedents, d, Target::Area(sheet, b)),
+                |&(b, d)| {
+                    if overlaps(&b) {
+                        out.insert(d);
+                    }
+                },
+            );
+        };
         for c in area.c0..=area.c1.min(area.c0.saturating_add(WIDE_COLUMNS * 4)) {
             if let Some(list) = self.column_readers.get(&(sheet, c)) {
-                out.extend(list.iter().filter(|(b, _)| overlaps(b)).map(|&(_, d)| d));
+                column(list);
             }
         }
         if area.width() > WIDE_COLUMNS * 4 {
             for (&(s, _), list) in &self.column_readers {
                 if s == sheet {
-                    out.extend(list.iter().filter(|(b, _)| overlaps(b)).map(|&(_, d)| d));
+                    column(list);
                 }
             }
         }
-        out.extend(self.wide_readers.iter().filter(|(s, b, _)| *s == sheet && overlaps(b)).map(|&(_, _, d)| d));
+        self.wide_readers.each(
+            |&(s, b, d)| still_reads(&self.precedents, d, Target::Area(s, b)),
+            |&(s, b, d)| {
+                if s == sheet && overlaps(&b) {
+                    out.insert(d);
+                }
+            },
+        );
         out
     }
 
     /// Every formula that reads any of `seeds`, directly or indirectly.
+    ///
+    /// Breadth first, a wave at a time, so that a column's list of range
+    /// readers is read once per wave (checking each range against the wave's
+    /// rows in that column) instead of once per cell: pasting many values
+    /// into a column of moving averages would otherwise read the whole list
+    /// for every pasted cell.
     pub fn dependents(&self, seeds: &[CellKey]) -> HashSet<CellKey> {
         let mut seen = HashSet::default();
-        let mut queue: VecDeque<CellKey> = seeds.iter().copied().collect();
-        while let Some(k) = queue.pop_front() {
-            self.for_each_reader(k, &mut |d| {
+        let mut wave: Vec<CellKey> = seeds.to_vec();
+        let mut next: Vec<CellKey> = Vec::new();
+        while !wave.is_empty() {
+            let mut reached = |d: CellKey| {
                 if seen.insert(d) {
-                    queue.push_back(d);
+                    next.push(d);
                 }
-            });
+            };
+            for &k in &wave {
+                self.each_cell_reader(k, &mut reached);
+                self.wide_readers.each(
+                    |&(s, b, d)| still_reads(&self.precedents, d, Target::Area(s, b)),
+                    |&(sheet, b, d)| {
+                        if sheet == k.sheet && b.contains(k.col, k.row) {
+                            reached(d);
+                        }
+                    },
+                );
+            }
+            if !self.column_readers.is_empty() {
+                wave.sort_unstable_by_key(|k| (k.sheet, k.col, k.row));
+                for group in wave.chunk_by(|a, b| (a.sheet, a.col) == (b.sheet, b.col)) {
+                    let (sheet, col) = (group[0].sheet, group[0].col);
+                    let Some(list) = self.column_readers.get(&(sheet, col)) else { continue };
+                    list.each(
+                        |&(b, d)| still_reads(&self.precedents, d, Target::Area(sheet, b)),
+                        |&(b, d)| {
+                            // Rows are sorted: the first at or below r0 decides.
+                            let i = group.partition_point(|k| k.row < b.r0);
+                            if group.get(i).is_some_and(|k| k.row <= b.r1) {
+                                reached(d);
+                            }
+                        },
+                    );
+                }
+            }
+            std::mem::swap(&mut wave, &mut next);
+            next.clear();
         }
         seen
     }
@@ -337,24 +446,32 @@ impl DepGraph {
         drop(fill);
         let readers = |i: usize| &reader_edges[reader_at[i] as usize..reader_at[i + 1] as usize];
 
-        // Kahn's algorithm.
+        // Kahn's algorithm, a wave at a time: a wave is every cell whose
+        // inputs were all in earlier waves.
         let mut waiting: Vec<u32> = (0..n).map(|i| read_at[i + 1] - read_at[i]).collect();
-        let mut queue: VecDeque<u32> = (0..n as u32).filter(|&i| waiting[i as usize] == 0).collect();
+        let mut wave: Vec<u32> = (0..n as u32).filter(|&i| waiting[i as usize] == 0).collect();
+        let mut next: Vec<u32> = Vec::new();
         let mut done = vec![false; n];
         let mut order = Vec::with_capacity(n);
-        while let Some(i) = queue.pop_front() {
-            let i = i as usize;
-            done[i] = true;
-            order.push(nodes[i]);
-            for &r in readers(i) {
-                waiting[r as usize] -= 1;
-                if waiting[r as usize] == 0 {
-                    queue.push_back(r);
+        let mut waves = Vec::new();
+        while !wave.is_empty() {
+            for &i in &wave {
+                let i = i as usize;
+                done[i] = true;
+                order.push(nodes[i]);
+                for &r in readers(i) {
+                    waiting[r as usize] -= 1;
+                    if waiting[r as usize] == 0 {
+                        next.push(r);
+                    }
                 }
             }
+            waves.push(order.len());
+            std::mem::swap(&mut wave, &mut next);
+            next.clear();
         }
         if order.len() == n {
-            return Plan { order, cyclic: Vec::new() };
+            return Plan { order, cyclic: Vec::new(), waves };
         }
 
         // Peel cells downstream of cycles, from the far end inwards.
@@ -381,7 +498,7 @@ impl DepGraph {
         }
         let cyclic = left.iter().filter(|&&i| !is_peeled[i]).map(|&i| nodes[i]).collect();
         order.extend(peeled.iter().rev().map(|&i| nodes[i]));
-        Plan { order, cyclic }
+        Plan { order, cyclic, waves }
     }
 }
 
@@ -418,7 +535,77 @@ mod tests {
         g.for_each_reader(k(0, 0), &mut |d| seen.push(d));
         assert_eq!(seen, vec![k(1, 0)]);
         assert!(g.column_readers.is_empty());
-        assert!(g.wide_readers.is_empty());
+        assert!(g.wide_readers.items.is_empty());
+    }
+
+    #[test]
+    fn readers_stay_right_through_random_edits() {
+        // Small grid, many repeats: formulas set, reset and removed at random.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rand = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(n)) as u32
+        };
+        let mut g = DepGraph::default();
+        let mut model: HashMap<CellKey, Vec<Target>> = HashMap::default();
+        for step in 0..6000 {
+            let cell = k(rand(6), rand(30));
+            if rand(3) == 0 {
+                g.remove(cell);
+                model.remove(&cell);
+            } else {
+                let mut targets = Vec::new();
+                for _ in 0..1 + rand(3) {
+                    targets.push(match rand(4) {
+                        0 | 1 => Target::Cell(k(rand(6), rand(30))),
+                        2 => {
+                            let (c, r) = (rand(6), rand(30));
+                            Target::Area(0, Bounds { c0: c, r0: r, c1: c + rand(2), r1: r + rand(10) })
+                        }
+                        _ => Target::Area(0, Bounds { c0: 0, r0: rand(30), c1: WIDE_COLUMNS + 1, r1: 29 }),
+                    });
+                }
+                g.set_precedents(cell, targets.clone());
+                model.insert(cell, targets);
+            }
+            if step % 7 == 0 {
+                for _ in 0..8 {
+                    let probe = k(rand(8), rand(32));
+                    let mut got = HashSet::default();
+                    g.for_each_reader(probe, &mut |d| {
+                        got.insert(d);
+                    });
+                    let want: HashSet<CellKey> = model
+                        .iter()
+                        .filter(|(_, ts)| {
+                            ts.iter().any(|t| match *t {
+                                Target::Cell(p) => p == probe,
+                                Target::Area(s, b) => s == probe.sheet && b.contains(probe.col, probe.row),
+                            })
+                        })
+                        .map(|(&d, _)| d)
+                        .collect();
+                    assert_eq!(got, want, "step {step}, probe {probe:?}");
+                }
+                let area = Bounds { c0: rand(6), r0: rand(30), c1: 7, r1: 31 };
+                let want: HashSet<CellKey> = model
+                    .iter()
+                    .filter(|(_, ts)| {
+                        ts.iter().any(|t| match *t {
+                            Target::Cell(p) => area.contains(p.col, p.row),
+                            Target::Area(_, b) => b.c0 <= area.c1 && area.c0 <= b.c1 && b.r0 <= area.r1 && area.r0 <= b.r1,
+                        })
+                    })
+                    .map(|(&d, _)| d)
+                    .collect();
+                assert_eq!(g.readers_of_area(0, area), want, "step {step}, area {area:?}");
+            }
+        }
+        // Lists do not grow without bound when the same formulas are reset.
+        let total: usize = g.column_readers.values().map(|l| l.items.len()).sum::<usize>() + g.wide_readers.items.len();
+        assert!(total < 2000, "{total} column entries for {} formulas", model.len());
     }
 
     #[test]
